@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; style-src 'self' 'unsafe-inline'">
+<title>MultiBoard</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="main"></canvas>
+<canvas id="live"></canvas>
+
+<div id="toolbar" class="ui"></div>
+<div id="pagebar" class="ui" hidden></div>
+<div id="toasts" class="ui"></div>
+
+<div id="snip" hidden><canvas id="snipCanvas"></canvas></div>
+
+<div id="timer" hidden>
+  <div class="timer-title">Break</div>
+  <div class="timer-time">10:00</div>
+  <div class="timer-hint">↑ ↓ adjust the time &nbsp;·&nbsp; Esc to close</div>
+</div>
+
+<div id="modal" class="ui" hidden>
+  <div class="modal-panel">
+    <div class="modal-head"><span id="modalTitle"></span><button id="modalClose" title="Close">✕</button></div>
+    <div id="modalBody"></div>
+  </div>
+</div>
+
+<script src="core.js"></script>
+<script src="../i18n.js"></script>
+<script src="i18n-run.js"></script>
+<script src="app.js"></script>
+<script src="extras.js"></script>
+  <script src="features.js"></script>
+</body>
+</html>

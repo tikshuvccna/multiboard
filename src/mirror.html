@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>MultiBoard mirror</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; }
+  video { width: 100%; height: 100%; object-fit: contain; display: block; }
+  #msg { position: fixed; left: 0; right: 0; top: 45%; text-align: center; color: #bbb; font: 18px "Segoe UI", Arial, sans-serif; }
+</style>
+<video id="v" autoplay muted></video>
+<div id="msg"></div>
+<script>
+  const q = new URLSearchParams(location.search);
+  const v = document.getElementById('v');
+  if (q.get('fit') === 'fill') v.style.objectFit = 'cover';
+  navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: { mandatory: { chromeMediaSource: 'desktop', chromeMediaSourceId: q.get('id'), maxFrameRate: 30 } },
+  }).then((s) => { v.srcObject = s; }).catch((e) => { document.getElementById('msg').textContent = 'Could not mirror: ' + e.message; });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') window.close(); });
+</script>

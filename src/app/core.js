@@ -1,0 +1,835 @@
+'use strict';
+// Drawing model: object geometry, rendering, hit testing, transforms.
+(function () {
+  const MB = (window.MB = window.MB || {});
+  const TAU = Math.PI * 2;
+  const geomCache = new WeakMap();
+  const localCache = new WeakMap();
+  const boundsCache = new WeakMap();
+  const layoutCache = new WeakMap();
+  const imgCache = new Map();
+  const mctx = document.createElement('canvas').getContext('2d');
+  const scratch = document.createElement('canvas');
+  const sctx = scratch.getContext('2d');
+
+  MB.NOTE_W = 200;
+  MB.onImageLoad = null;
+  const BOX = new Set(['rect', 'ellipse', 'rrect', 'tri', 'diamond', 'pent', 'hex', 'oct', 'star', 'star6', 'burst', 'bubble']);
+  MB.BOX = BOX;
+  const shapeCache = new WeakMap();
+  const isRainbow = (o) => o.fx === 'rainbow' || o.fx === 'neon';
+  const isGlow = (o) => o.fx === 'glow' || o.fx === 'neon';
+
+  // ---- stroke geometry ---------------------------------------------------
+  function radiusAt(size, p) {
+    return Math.max(0.35, (size / 2) * (0.3 + 1.4 * p));
+  }
+
+  // Constant-width stroke: quadratic curves through the midpoints.
+  function simplePath(pts) {
+    const p = new Path2D();
+    const n = pts.length / 3;
+    p.moveTo(pts[0], pts[1]);
+    if (n === 1) { p.lineTo(pts[0] + 0.01, pts[1]); return p; }
+    if (n === 2) { p.lineTo(pts[3], pts[4]); return p; }
+    for (let i = 1; i < n - 1; i++) {
+      const x = pts[i * 3], y = pts[i * 3 + 1];
+      p.quadraticCurveTo(x, y, (x + pts[i * 3 + 3]) / 2, (y + pts[i * 3 + 4]) / 2);
+    }
+    p.lineTo(pts[(n - 1) * 3], pts[(n - 1) * 3 + 1]);
+    return p;
+  }
+
+  // Resample along the smoothed curve -> flat [x, y, radius, ...]
+  function resample(pts, size, usePressure) {
+    const n = pts.length / 3;
+    const pr = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      if (!usePressure) { pr[i] = 0.5; continue; }
+      let s = 0, c = 0;
+      for (let j = Math.max(0, i - 2); j <= Math.min(n - 1, i + 2); j++) { s += pts[j * 3 + 2]; c++; }
+      pr[i] = s / c;
+    }
+    const out = [];
+    const step = Math.max(0.6, size * 0.12);
+    if (n < 3) {
+      for (let i = 0; i < n; i++) out.push(pts[i * 3], pts[i * 3 + 1], radiusAt(size, pr[i]));
+      return out;
+    }
+    let ax = pts[0], ay = pts[1], ap = pr[0];
+    out.push(ax, ay, radiusAt(size, ap));
+    for (let i = 1; i < n - 1; i++) {
+      const cx = pts[i * 3], cy = pts[i * 3 + 1], cp = pr[i];
+      const last = i === n - 2;
+      const bx = last ? pts[i * 3 + 3] : (cx + pts[i * 3 + 3]) / 2;
+      const by = last ? pts[i * 3 + 4] : (cy + pts[i * 3 + 4]) / 2;
+      const bp = last ? pr[i + 1] : (cp + pr[i + 1]) / 2;
+      const len = Math.hypot(cx - ax, cy - ay) + Math.hypot(bx - cx, by - cy);
+      const steps = Math.max(1, Math.ceil(len / step));
+      for (let s = 1; s <= steps; s++) {
+        const t = s / steps, u = 1 - t;
+        out.push(
+          u * u * ax + 2 * u * t * cx + t * t * bx,
+          u * u * ay + 2 * u * t * cy + t * t * by,
+          radiusAt(size, u * u * ap + 2 * u * t * cp + t * t * bp)
+        );
+      }
+      ax = bx; ay = by; ap = bp;
+    }
+    return out;
+  }
+
+  // Union of one capsule per sample pair (samples i0..i1). Every capsule winds
+  // the same way, so a non-zero fill has no holes on tight turns.
+  function capsulePath(out, i0, i1) {
+    const path = new Path2D();
+    if (i1 <= i0) { path.arc(out[i0 * 3], out[i0 * 3 + 1], out[i0 * 3 + 2], 0, TAU); return path; }
+    for (let i = i0; i < i1; i++) {
+      const x0 = out[i * 3], y0 = out[i * 3 + 1], r0 = out[i * 3 + 2];
+      const x1 = out[i * 3 + 3], y1 = out[i * 3 + 4], r1 = out[i * 3 + 5];
+      const a1 = Math.atan2(y1 - y0, x1 - x0) - Math.PI / 2;
+      path.moveTo(x1 + r1 * Math.cos(a1), y1 + r1 * Math.sin(a1));
+      path.arc(x1, y1, r1, a1, a1 + Math.PI);
+      path.arc(x0, y0, r0, a1 + Math.PI, a1 + TAU);
+      path.closePath();
+    }
+    return path;
+  }
+
+  function strokeGeom(o) {
+    let g = geomCache.get(o);
+    if (g) return g;
+    g = {};
+    const pressure = !!o.pr && !o.hl;
+    if (isRainbow(o) && !o.hl) {
+      // colour runs along the stroke: split into short chunks, one hue each
+      const out = resample(o.pts, o.size, pressure);
+      const m = out.length / 3;
+      const chunkLen = Math.max(3, o.size * 0.7);
+      g.chunks = [];
+      const hueAt = (len) => `hsl(${(((o.hue || 0) + len * 0.9) % 360).toFixed(0)} 96% 56%)`;
+      if (m === 1) g.chunks.push({ path: capsulePath(out, 0, 0), color: hueAt(0) });
+      let i0 = 0, acc = 0, total = 0;
+      for (let i = 1; i < m; i++) {
+        acc += Math.hypot(out[i * 3] - out[i * 3 - 3], out[i * 3 + 1] - out[i * 3 - 2]);
+        if (acc >= chunkLen || i === m - 1) {
+          g.chunks.push({ path: capsulePath(out, i0, i), color: hueAt(total) });
+          total += acc; acc = 0; i0 = i;
+        }
+      }
+    } else if (pressure) {
+      const out = resample(o.pts, o.size, true);
+      g.fill = capsulePath(out, 0, out.length / 3 - 1);
+    } else {
+      g.line = simplePath(o.pts);
+    }
+    if (isGlow(o) && !o.hl) {
+      if (pressure) { const c = resample(o.pts, o.size * 0.34, true); g.coreFill = capsulePath(c, 0, c.length / 3 - 1); }
+      else g.coreLine = g.line || simplePath(o.pts);
+    }
+    geomCache.set(o, g);
+    return g;
+  }
+
+  function loopPath(pts) {
+    const p = new Path2D();
+    for (let i = 0; i < pts.length; i += 3) { if (i) p.lineTo(pts[i], pts[i + 1]); else p.moveTo(pts[i], pts[i + 1]); }
+    p.closePath();
+    return p;
+  }
+  function drawStroke(ctx, o, base, sc) {
+    if (o.fillC) { ctx.fillStyle = o.fillC; ctx.fill(loopPath(o.pts)); }
+    const g = strokeGeom(o);
+    const glow = isGlow(o) && !o.hl;
+    if (glow) ctx.shadowBlur = Math.max(7, o.size * 2.4) * sc;
+    if (g.chunks) {
+      for (const c of g.chunks) {
+        ctx.fillStyle = c.color;
+        if (glow) ctx.shadowColor = c.color;
+        ctx.fill(c.path);
+      }
+    } else if (g.fill) {
+      ctx.fillStyle = o.color;
+      if (glow) ctx.shadowColor = o.color;
+      ctx.fill(g.fill);
+    } else {
+      if (o.hl) ctx.globalAlpha = base * 0.4;
+      ctx.strokeStyle = o.color;
+      if (glow) ctx.shadowColor = o.color;
+      ctx.lineWidth = o.size;
+      ctx.stroke(g.line);
+    }
+    ctx.shadowBlur = 0;
+    ctx.shadowColor = 'transparent';
+    if (glow) {
+      ctx.globalAlpha = base * 0.82;
+      if (g.coreFill) { ctx.fillStyle = '#fff'; ctx.fill(g.coreFill); } else {
+        ctx.strokeStyle = '#fff'; ctx.lineWidth = Math.max(0.8, o.size * 0.34); ctx.stroke(g.coreLine);
+      }
+    }
+    ctx.globalAlpha = base;
+  }
+
+  // ---- text --------------------------------------------------------------
+  function fontOf(o) { return `${o.fs}px "Segoe UI", Arial, sans-serif`; }
+  MB.fontOf = fontOf;
+
+  function layoutText(o) {
+    let L = layoutCache.get(o);
+    if (L) return L;
+    mctx.font = fontOf(o);
+    const lh = o.fs * 1.25;
+    let lines = [];
+    if (o.note) {
+      const pad = 12 * (o.nw / MB.NOTE_W);
+      const maxW = o.nw - 2 * pad;
+      for (const para of o.text.split('\n')) {
+        let line = '';
+        for (const word of para.split(' ')) {
+          const t = line ? line + ' ' + word : word;
+          if (line && mctx.measureText(t).width > maxW) { lines.push(line); line = word; } else line = t;
+        }
+        lines.push(line);
+      }
+      L = { lines, lh, pad, w: o.nw, h: Math.max(o.nw, lines.length * lh + 2 * pad), tw: maxW };
+    } else {
+      lines = o.text.split('\n');
+      let w = 0;
+      for (const l of lines) w = Math.max(w, mctx.measureText(l).width);
+      L = { lines, lh, pad: 0, w, h: lines.length * lh, tw: w };
+    }
+    layoutCache.set(o, L);
+    return L;
+  }
+  MB.layoutText = layoutText;
+
+  const STRONG = /[A-Za-zÀ-ɏ֐-ࣿ]/;
+  function isRtl(line) {
+    const m = line.match(STRONG);
+    return !!m && m[0] >= '֐';
+  }
+
+  function drawText(ctx, o, fill) {
+    const L = layoutText(o);
+    if (o.note) {
+      ctx.save();
+      ctx.shadowColor = 'rgba(0,0,0,.28)';
+      ctx.shadowBlur = 10;
+      ctx.shadowOffsetY = 3;
+      ctx.fillStyle = o.note;
+      ctx.beginPath();
+      ctx.roundRect(o.x, o.y, L.w, L.h, 4);
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.font = fontOf(o);
+    ctx.fillStyle = o.note ? o.color : fill;
+    ctx.textBaseline = 'top';
+    for (let i = 0; i < L.lines.length; i++) {
+      const rtl = isRtl(L.lines[i]);
+      ctx.direction = rtl ? 'rtl' : 'ltr';
+      ctx.textAlign = rtl ? 'right' : 'left';
+      ctx.fillText(L.lines[i], o.x + L.pad + (rtl ? L.tw : 0), o.y + L.pad + i * L.lh + (L.lh - o.fs) * 0.42);
+    }
+    ctx.direction = 'ltr';
+    ctx.textAlign = 'left';
+  }
+
+  // ---- images ------------------------------------------------------------
+  function getImg(src) {
+    let im = imgCache.get(src);
+    if (!im) {
+      im = new Image();
+      im.onload = () => MB.onImageLoad && MB.onImageLoad();
+      im.src = src;
+      imgCache.set(src, im);
+    }
+    return im;
+  }
+  MB.getImg = getImg;
+
+  // ---- blur / pixelate: re-samples whatever is already on the canvas -------
+  function drawBlur(ctx, o) {
+    const m = ctx.getTransform();
+    const cw = ctx.canvas.width, ch = ctx.canvas.height;
+    let x0 = Math.min(o.x1, o.x2) * m.a + m.e, y0 = Math.min(o.y1, o.y2) * m.d + m.f;
+    let x1 = Math.max(o.x1, o.x2) * m.a + m.e, y1 = Math.max(o.y1, o.y2) * m.d + m.f;
+    x0 = Math.max(0, Math.round(x0)); y0 = Math.max(0, Math.round(y0));
+    x1 = Math.min(cw, Math.round(x1)); y1 = Math.min(ch, Math.round(y1));
+    const w = x1 - x0, h = y1 - y0;
+    if (w < 2 || h < 2) return;
+    const block = Math.max(2, (o.soft ? 7 : 10) * m.a);
+    scratch.width = Math.max(1, Math.round(w / block));
+    scratch.height = Math.max(1, Math.round(h / block));
+    sctx.imageSmoothingEnabled = true;
+    sctx.drawImage(ctx.canvas, x0, y0, w, h, 0, 0, scratch.width, scratch.height);
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.imageSmoothingEnabled = !!o.soft;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(scratch, 0, 0, scratch.width, scratch.height, x0, y0, w, h);
+    ctx.restore();
+  }
+
+  // rainbow paint for shapes and text: a gradient across the object
+  function paintOf(ctx, o) {
+    if (!isRainbow(o)) return o.color;
+    const b = MB.localBounds(o);
+    const g = ctx.createLinearGradient(b.x, b.y, b.x + (b.w || 1), b.y + (b.h || 1));
+    for (let i = 0; i <= 6; i++) g.addColorStop(i / 6, `hsl(${(((o.hue || 0) + i * 60) % 360).toFixed(0)} 96% 56%)`);
+    return g;
+  }
+
+  // ---- closed shapes that live in a box (x1,y1)-(x2,y2) ---------------------
+  function boxPath(o) {
+    let p = shapeCache.get(o);
+    if (p) return p;
+    p = new Path2D();
+    const x = Math.min(o.x1, o.x2), y = Math.min(o.y1, o.y2), w = Math.abs(o.x2 - o.x1), h = Math.abs(o.y2 - o.y1);
+    const cx = x + w / 2, cy = y + h / 2;
+    const poly = (n, rot, inner) => {
+      const m = inner ? n * 2 : n;
+      for (let i = 0; i < m; i++) {
+        const a = rot + (i * TAU) / m, r = inner && i % 2 ? inner : 1;
+        const px = cx + (Math.cos(a) * w * r) / 2, py = cy + (Math.sin(a) * h * r) / 2;
+        if (i) p.lineTo(px, py); else p.moveTo(px, py);
+      }
+      p.closePath();
+    };
+    switch (o.t) {
+      case 'ellipse': p.ellipse(cx, cy, w / 2, h / 2, 0, 0, TAU); break;
+      case 'rrect': p.roundRect(x, y, w, h, Math.min(w, h) * 0.18); break;
+      case 'tri': p.moveTo(cx, y); p.lineTo(x + w, y + h); p.lineTo(x, y + h); p.closePath(); break;
+      case 'diamond': poly(4, -Math.PI / 2); break;
+      case 'pent': poly(5, -Math.PI / 2); break;
+      case 'hex': poly(6, 0); break;
+      case 'oct': poly(8, Math.PI / 8); break;
+      case 'star': poly(5, -Math.PI / 2, 0.45); break;
+      case 'star6': poly(6, -Math.PI / 2, 0.58); break;
+      case 'burst': poly(12, -Math.PI / 2, 0.74); break;
+      case 'bubble': {
+        const bh = h * 0.78, r = Math.min(w, bh) * 0.2;
+        p.moveTo(x + r, y);
+        p.arcTo(x + w, y, x + w, y + bh, r); p.arcTo(x + w, y + bh, x, y + bh, r);
+        p.lineTo(x + w * 0.42, y + bh); p.lineTo(x + w * 0.14, y + h); p.lineTo(x + w * 0.22, y + bh);
+        p.arcTo(x, y + bh, x, y, r); p.arcTo(x, y, x + w, y, r);
+        p.closePath();
+        break;
+      }
+      default: p.rect(x, y, w, h);
+    }
+    shapeCache.set(o, p);
+    return p;
+  }
+
+  // ---- picture stamps, drawn in a 24-unit box centred on 0,0 -----------------
+  const GP = {
+    arrow: 'M-11 -3.5H2V-9L11 0 2 9V3.5H-11Z',
+    chev: 'M-6 -9H-1L8 0 -1 9H-6L3 0Z',
+    bookmark: 'M-6 -10H6V10L0 5 -6 10Z',
+    pin: 'M0 11C-3 5 -7 1 -7 -3A7 7 0 1 1 7 -3C7 1 3 5 0 11Z',
+    heart: 'M0 9.5C-9 3 -11 -1 -11 -4.5A5.5 5.5 0 0 1 0 -6A5.5 5.5 0 0 1 11 -4.5C11 -1 9 3 0 9.5Z',
+    plus: 'M-3 -10H3V-3H10V3H3V10H-3V3H-10V-3H-3Z',
+    minus: 'M-10 -3H10V3H-10Z',
+    star: 'M0 -11L3.2 -3.5 11 -3 5 2.2 7 10 0 5.8 -7 10 -5 2.2 -11 -3 -3.2 -3.5Z',
+    cur: 'M-7 -10V8L-2.5 3.5 1 10.5 3.8 9.2 0.5 2.5H6.5Z',
+  };
+  const gpCache = {};
+  const gp = (n) => gpCache[n] || (gpCache[n] = new Path2D(GP[n]));
+  const deg = (d) => (d * Math.PI) / 180;
+  MB.GLYPHS = [
+    ...[0, 45, 90, 135, 180, 225, 270, 315].map((d) => ({ g: 'arrow', rot: deg(d) })),
+    ...[0, 90, 180, 270].map((d) => ({ g: 'chev', rot: deg(d) })),
+    ...[0, 90, 180, 270].map((d) => ({ g: 'carrow', rot: deg(d) })),
+    { g: 'check' }, { g: 'cross' }, { g: 'plus' }, { g: 'minus' }, { g: 'q' }, { g: 'ex' }, { g: 'info' }, { g: 'no' }, { g: 'xc' },
+    { g: 'heart' }, { g: 'star' }, { g: 'pin' }, { g: 'flag' }, { g: 'bookmark' }, { g: 'cur' }, { g: 'hand' }, { g: 'ibeam' },
+  ];
+  MB.drawGlyph = function (ctx, g, color) {
+    ctx.fillStyle = ctx.strokeStyle = color;
+    ctx.lineCap = ctx.lineJoin = 'round';
+    const disc = () => { ctx.beginPath(); ctx.arc(0, 0, 11, 0, TAU); ctx.fill(); };
+    const letter = (ch) => {
+      disc();
+      ctx.fillStyle = '#fff'; ctx.font = '700 17px "Segoe UI", Arial, sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.direction = 'ltr';
+      ctx.fillText(ch, 0, 1);
+      ctx.textAlign = 'left';
+    };
+    switch (g) {
+      case 'carrow': disc(); ctx.save(); ctx.scale(0.62, 0.62); ctx.fillStyle = '#fff'; ctx.fill(gp('arrow')); ctx.restore(); break;
+      case 'q': letter('?'); break;
+      case 'ex': letter('!'); break;
+      case 'info': letter('i'); break;
+      case 'no': ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(0, 0, 9.5, 0, TAU); ctx.moveTo(-6.7, -6.7); ctx.lineTo(6.7, 6.7); ctx.stroke(); break;
+      case 'xc': disc(); ctx.strokeStyle = '#fff'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(-4.5, -4.5); ctx.lineTo(4.5, 4.5); ctx.moveTo(4.5, -4.5); ctx.lineTo(-4.5, 4.5); ctx.stroke(); break;
+      case 'check': ctx.lineWidth = 4.5; ctx.beginPath(); ctx.moveTo(-9, 0); ctx.lineTo(-3, 7); ctx.lineTo(9, -7); ctx.stroke(); break;
+      case 'cross': ctx.lineWidth = 4.5; ctx.beginPath(); ctx.moveTo(-8, -8); ctx.lineTo(8, 8); ctx.moveTo(8, -8); ctx.lineTo(-8, 8); ctx.stroke(); break;
+      case 'flag': ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(-7, -10); ctx.lineTo(-7, 11); ctx.stroke(); ctx.beginPath(); ctx.moveTo(-6, -10); ctx.lineTo(9, -5.5); ctx.lineTo(-6, -1); ctx.closePath(); ctx.fill(); break;
+      case 'pin': ctx.fill(gp('pin')); ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(0, -3, 2.6, 0, TAU); ctx.fill(); break;
+      case 'cur': ctx.fillStyle = '#fff'; ctx.strokeStyle = '#000'; ctx.lineWidth = 1.3; ctx.fill(gp('cur')); ctx.stroke(gp('cur')); break;
+      case 'ibeam': ctx.strokeStyle = '#000'; ctx.lineWidth = 1.6; ctx.beginPath(); ctx.moveTo(-4, -10); ctx.lineTo(4, -10); ctx.moveTo(-4, 10); ctx.lineTo(4, 10); ctx.moveTo(0, -10); ctx.lineTo(0, 10); ctx.stroke(); break;
+      case 'hand': ctx.font = '19px "Segoe UI Emoji", "Segoe UI Symbol", sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#000'; ctx.fillText(String.fromCodePoint(0x1f446), 0, 1); ctx.textAlign = 'left'; break;
+      default: if (GP[g]) ctx.fill(gp(g));
+    }
+  };
+
+  // ---- draw one object ---------------------------------------------------
+  MB.drawObj = function (ctx, o) {
+    const base = o.fadeAt ? Math.max(0, Math.min(1, (o.fadeAt - Date.now()) / 700)) : 1;
+    if (base <= 0) return;
+    const m = ctx.getTransform();
+    const sc = Math.hypot(m.a, m.b);
+    ctx.globalAlpha = base;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    if (o.t === 'stroke') { drawStroke(ctx, o, base, sc); return; }
+    if (o.t === 'blur') { drawBlur(ctx, o); return; }
+
+    const rotated = !!o.rot;
+    if (rotated) {
+      const c = MB.center(o);
+      ctx.save();
+      ctx.translate(c[0], c[1]); ctx.rotate(o.rot); ctx.translate(-c[0], -c[1]);
+    }
+    const glow = isGlow(o) && o.t !== 'image' && !o.note;
+    const paint = o.t === 'image' ? null : paintOf(ctx, o);
+    if (glow) {
+      ctx.shadowColor = o.fx === 'neon' ? '#ff5ad2' : o.color;
+      ctx.shadowBlur = Math.max(7, (o.size || o.fs * 0.14 || 4) * 2.4) * sc;
+    }
+    switch (o.t) {
+      case 'line':
+        ctx.strokeStyle = paint;
+        ctx.lineWidth = o.size;
+        ctx.beginPath();
+        ctx.moveTo(o.x1, o.y1);
+        ctx.lineTo(o.x2, o.y2);
+        ctx.stroke();
+        break;
+      case 'arrow': case 'darrow': {
+        const len = Math.hypot(o.x2 - o.x1, o.y2 - o.y1);
+        if (len < 0.5) break;
+        const ux = (o.x2 - o.x1) / len, uy = (o.y2 - o.y1) / len;
+        const two = o.t === 'darrow';
+        const head = Math.min(len / (two ? 2 : 1), Math.max(12, o.size * 4));
+        const half = head * 0.42;
+        ctx.strokeStyle = ctx.fillStyle = paint;
+        ctx.lineWidth = o.size;
+        ctx.beginPath();
+        ctx.moveTo(o.x1 + (two ? ux * head * 0.8 : 0), o.y1 + (two ? uy * head * 0.8 : 0));
+        ctx.lineTo(o.x2 - ux * head * 0.8, o.y2 - uy * head * 0.8);
+        ctx.stroke();
+        const tip = (tx, ty, dx, dy) => {
+          const bx = tx - dx * head, by = ty - dy * head;
+          ctx.beginPath();
+          ctx.moveTo(tx, ty);
+          ctx.lineTo(bx - dy * half, by + dx * half);
+          ctx.lineTo(bx + dy * half, by - dx * half);
+          ctx.closePath();
+          ctx.fill();
+        };
+        tip(o.x2, o.y2, ux, uy);
+        if (two) tip(o.x1, o.y1, -ux, -uy);
+        break;
+      }
+      case 'elbow': case 'earrow': {
+        const P = MB.elbowPts(o);
+        const head = o.t === 'earrow' ? Math.max(12, o.size * 4) : 0;
+        const last = P[P.length - 1], prev = P[P.length - 2];
+        const ll = Math.hypot(last[0] - prev[0], last[1] - prev[1]) || 1;
+        const ux = (last[0] - prev[0]) / ll, uy = (last[1] - prev[1]) / ll;
+        ctx.strokeStyle = ctx.fillStyle = paint;
+        ctx.lineWidth = o.size; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+        ctx.beginPath();
+        P.forEach((p, i) => {
+          const q = i === P.length - 1 && head ? [p[0] - ux * Math.min(head * 0.8, ll), p[1] - uy * Math.min(head * 0.8, ll)] : p;
+          if (i) ctx.lineTo(q[0], q[1]); else ctx.moveTo(q[0], q[1]);
+        });
+        ctx.stroke();
+        if (head) {
+          const h = Math.min(head, ll * 2), half = h * 0.42, bx = last[0] - ux * h, by = last[1] - uy * h;
+          ctx.beginPath(); ctx.moveTo(last[0], last[1]); ctx.lineTo(bx - uy * half, by + ux * half); ctx.lineTo(bx + uy * half, by - ux * half); ctx.closePath(); ctx.fill();
+        }
+        break;
+      }
+      case 'glyph':
+        ctx.save();
+        ctx.translate(o.x, o.y);
+        ctx.scale(o.s / 24, o.s / 24);
+        MB.drawGlyph(ctx, o.g, o.color);
+        ctx.restore();
+        break;
+      default:
+        if (BOX.has(o.t)) {
+          if (o.fill) { ctx.fillStyle = paint; ctx.fill(boxPath(o)); } else {
+            ctx.strokeStyle = paint; ctx.lineWidth = o.size; ctx.stroke(boxPath(o));
+          }
+        }
+        break;
+      case 'text':
+        drawText(ctx, o, paint);
+        break;
+      case 'image': {
+        const im = getImg(o.src);
+        if (im.complete && im.naturalWidth) {
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(im, o.x, o.y, o.w, o.h);
+        }
+        break;
+      }
+      case 'stamp':
+        ctx.fillStyle = paint;
+        ctx.beginPath();
+        ctx.arc(o.x, o.y, o.r, 0, TAU);
+        ctx.fill();
+        ctx.shadowBlur = 0; ctx.shadowColor = 'transparent';
+        ctx.strokeStyle = '#fff';
+        ctx.lineWidth = Math.max(1.5, o.r * 0.12);
+        ctx.stroke();
+        ctx.fillStyle = '#fff';
+        ctx.font = `600 ${o.r * 1.15}px "Segoe UI", Arial, sans-serif`;
+        ctx.direction = 'ltr';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(o.n), o.x, o.y + o.r * 0.06);
+        ctx.textAlign = 'left';
+        break;
+    }
+    ctx.shadowBlur = 0;
+    ctx.shadowColor = 'transparent';
+    if (rotated) ctx.restore();
+    ctx.globalAlpha = 1;
+  };
+
+  // ---- whole scene -------------------------------------------------------
+  // opt: { dpr, view:{x,y,k}, skip }
+  MB.renderScene = function (ctx, scene, opt) {
+    const dpr = opt.dpr, v = opt.view;
+    const cw = ctx.canvas.width, ch = ctx.canvas.height;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.clearRect(0, 0, cw, ch);
+    const bg = scene.bg;
+    if (bg && bg.color) {
+      ctx.globalAlpha = bg.alpha === undefined ? 1 : bg.alpha;
+      ctx.fillStyle = bg.color;
+      ctx.fillRect(0, 0, cw, ch);
+      ctx.globalAlpha = 1;
+      if (bg.pattern && bg.pattern !== 'none') drawPattern(ctx, bg, v, dpr, cw, ch);
+    }
+    ctx.setTransform(dpr * v.k, 0, 0, dpr * v.k, dpr * v.x, dpr * v.y);
+    if (bg && bg.image) {
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(bg.image, 0, 0, bg.w, bg.h);
+    }
+    for (const o of scene.objects) if (o !== opt.skip) MB.drawObj(ctx, o);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+  };
+
+  MB.isDark = function (hex) {
+    const n = parseInt(String(hex).slice(1), 16);
+    return ((n >> 16) & 255) * 0.299 + ((n >> 8) & 255) * 0.587 + (n & 255) * 0.114 < 128;
+  };
+
+  function drawPattern(ctx, bg, v, dpr, cw, ch) {
+    let sp = 32 * v.k;
+    while (sp < 14) sp *= 4;
+    while (sp > 140) sp /= 4;
+    sp *= dpr;
+    const ox = ((v.x * dpr) % sp + sp) % sp, oy = ((v.y * dpr) % sp + sp) % sp;
+    const dark = MB.isDark(bg.color);
+    const col = dark ? 'rgba(255,255,255,' : 'rgba(0,0,40,';
+    if (bg.pattern === 'dots') {
+      ctx.fillStyle = col + (dark ? '.22)' : '.2)');
+      const r = Math.max(1, dpr * 1.1);
+      for (let x = ox; x < cw; x += sp) for (let y = oy; y < ch; y += sp) ctx.fillRect(x - r, y - r, r * 2, r * 2);
+      return;
+    }
+    ctx.strokeStyle = col + (dark ? '.12)' : '.1)');
+    ctx.lineWidth = Math.max(1, dpr);
+    ctx.beginPath();
+    if (bg.pattern === 'grid' || bg.pattern === 'axis') for (let x = ox; x < cw; x += sp) { ctx.moveTo(Math.round(x) + 0.5, 0); ctx.lineTo(Math.round(x) + 0.5, ch); }
+    for (let y = oy; y < ch; y += sp) { ctx.moveTo(0, Math.round(y) + 0.5); ctx.lineTo(cw, Math.round(y) + 0.5); }
+    ctx.stroke();
+    if (bg.pattern === 'axis') {
+      // x / y axes through a fixed point of the board, with a tick on every grid line
+      const ax = Math.round(((bg.ax || 0) * v.k + v.x) * dpr) + 0.5, ay = Math.round(((bg.ay || 0) * v.k + v.y) * dpr) + 0.5;
+      ctx.strokeStyle = col + (dark ? '.8)' : '.75)');
+      ctx.lineWidth = Math.max(1.5, dpr * 1.6);
+      ctx.beginPath();
+      ctx.moveTo(ax, 0); ctx.lineTo(ax, ch); ctx.moveTo(0, ay); ctx.lineTo(cw, ay);
+      const t = 4 * dpr;
+      for (let x = ((ax % sp) + sp) % sp; x < cw; x += sp) { ctx.moveTo(x, ay - t); ctx.lineTo(x, ay + t); }
+      for (let y = ((ay % sp) + sp) % sp; y < ch; y += sp) { ctx.moveTo(ax - t, y); ctx.lineTo(ax + t, y); }
+      ctx.stroke();
+    }
+  }
+
+  // a connector that leaves sideways (or up/down, whichever distance is longer), bends in the middle
+  MB.elbowPts = function (o) {
+    const { x1, y1, x2, y2 } = o;
+    if (Math.abs(x2 - x1) >= Math.abs(y2 - y1)) { const mx = (x1 + x2) / 2; return [[x1, y1], [mx, y1], [mx, y2], [x2, y2]]; }
+    const my = (y1 + y2) / 2;
+    return [[x1, y1], [x1, my], [x2, my], [x2, y2]];
+  };
+
+  // ---- bounds / hit testing ----------------------------------------------
+  // localBounds: the box before the object's own rotation is applied
+  MB.localBounds = function (o) {
+    let b = localCache.get(o);
+    if (b) return b;
+    switch (o.t) {
+      case 'stroke': {
+        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        for (let i = 0; i < o.pts.length; i += 3) {
+          const x = o.pts[i], y = o.pts[i + 1];
+          if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+        }
+        const r = o.size * (o.pr ? 0.85 : 0.5);
+        b = { x: x0 - r, y: y0 - r, w: x1 - x0 + 2 * r, h: y1 - y0 + 2 * r };
+        break;
+      }
+      case 'glyph': b = { x: o.x - o.s / 2, y: o.y - o.s / 2, w: o.s, h: o.s }; break;
+      case 'text': { const L = layoutText(o); b = { x: o.x, y: o.y, w: Math.max(L.w, 8), h: L.h }; break; }
+      case 'image': b = { x: o.x, y: o.y, w: o.w, h: o.h }; break;
+      case 'stamp': b = { x: o.x - o.r, y: o.y - o.r, w: o.r * 2, h: o.r * 2 }; break;
+      default:
+        if (o.x1 !== undefined) {
+          // lines, arrows, box shapes, blur
+          const r = o.t === 'blur' ? 0 : o.t === 'arrow' || o.t === 'darrow' || o.t === 'earrow' ? Math.max(6, o.size * 2) : o.size / 2;
+          const x = Math.min(o.x1, o.x2), y = Math.min(o.y1, o.y2);
+          b = { x: x - r, y: y - r, w: Math.abs(o.x2 - o.x1) + 2 * r, h: Math.abs(o.y2 - o.y1) + 2 * r };
+        } else b = { x: 0, y: 0, w: 0, h: 0 };
+    }
+    localCache.set(o, b);
+    return b;
+  };
+
+  MB.center = function (o) {
+    const b = MB.localBounds(o);
+    return [b.x + b.w / 2, b.y + b.h / 2];
+  };
+
+  MB.bounds = function (o) {
+    if (!o.rot) return MB.localBounds(o);
+    let b = boundsCache.get(o);
+    if (b) return b;
+    const l = MB.localBounds(o), cx = l.x + l.w / 2, cy = l.y + l.h / 2;
+    const c = Math.abs(Math.cos(o.rot)), s = Math.abs(Math.sin(o.rot));
+    const w = l.w * c + l.h * s, h = l.w * s + l.h * c;
+    b = { x: cx - w / 2, y: cy - h / 2, w, h };
+    boundsCache.set(o, b);
+    return b;
+  };
+
+  MB.unionBounds = function (objs) {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity, any = false;
+    for (const o of objs) {
+      const b = MB.bounds(o);
+      any = true;
+      x0 = Math.min(x0, b.x); y0 = Math.min(y0, b.y); x1 = Math.max(x1, b.x + b.w); y1 = Math.max(y1, b.y + b.h);
+    }
+    return any ? { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } : null;
+  };
+
+  function segDist(px, py, ax, ay, bx, by) {
+    const dx = bx - ax, dy = by - ay;
+    const l2 = dx * dx + dy * dy;
+    let t = l2 ? ((px - ax) * dx + (py - ay) * dy) / l2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    return Math.hypot(px - ax - t * dx, py - ay - t * dy);
+  }
+  MB.segDist = segDist;
+
+  // world point -> the object's un-rotated frame
+  MB.toLocal = function (o, x, y) {
+    if (!o.rot) return [x, y];
+    const c = MB.center(o), cs = Math.cos(-o.rot), sn = Math.sin(-o.rot);
+    return [c[0] + (x - c[0]) * cs - (y - c[1]) * sn, c[1] + (x - c[0]) * sn + (y - c[1]) * cs];
+  };
+
+  // is the point inside the shape's area (used by the paint bucket, which fills unfilled shapes too)
+  MB.hitFill = function (o, x, y) {
+    [x, y] = MB.toLocal(o, x, y);
+    mctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (BOX.has(o.t)) return mctx.isPointInPath(boxPath(o), x, y);
+    if (o.t === 'stroke' && o.pts.length > 12) return mctx.isPointInPath(loopPath(o.pts), x, y);
+    return false;
+  };
+
+  MB.hit = function (o, x, y, tol) {
+    [x, y] = MB.toLocal(o, x, y);
+    const b = MB.localBounds(o);
+    if (x < b.x - tol || y < b.y - tol || x > b.x + b.w + tol || y > b.y + b.h + tol) return false;
+    switch (o.t) {
+      case 'stroke': {
+        const r = tol + o.size / 2, p = o.pts;
+        if (o.fillC && p.length > 6) { mctx.setTransform(1, 0, 0, 1, 0, 0); if (mctx.isPointInPath(loopPath(p), x, y)) return true; }
+        if (p.length === 3) return Math.hypot(x - p[0], y - p[1]) <= r;
+        for (let i = 0; i + 5 < p.length; i += 3) if (segDist(x, y, p[i], p[i + 1], p[i + 3], p[i + 4]) <= r) return true;
+        return false;
+      }
+      case 'line': case 'arrow': case 'darrow':
+        return segDist(x, y, o.x1, o.y1, o.x2, o.y2) <= tol + o.size / 2 + 2;
+      case 'elbow': case 'earrow': {
+        const P = MB.elbowPts(o);
+        for (let i = 0; i + 1 < P.length; i++) if (segDist(x, y, P[i][0], P[i][1], P[i + 1][0], P[i + 1][1]) <= tol + o.size / 2 + 2) return true;
+        return false;
+      }
+      default:
+        if (BOX.has(o.t)) {
+          const p = boxPath(o);
+          mctx.setTransform(1, 0, 0, 1, 0, 0);
+          mctx.lineWidth = o.size + 2 * tol + 4;
+          return (o.fill && mctx.isPointInPath(p, x, y)) || mctx.isPointInStroke(p, x, y);
+        }
+        return true;
+    }
+  };
+
+  // ---- transforms (objects are immutable; always returns a new one) -------
+  // T = {dx,dy}                         move
+  //     {type:'scale',ax,ay,ang,sx,sy}  scale about an anchor, along axes turned by ang
+  //     {type:'rot',cx,cy,d}            rotate about a point
+  function mapper(T) {
+    if (T.type === 'scale') {
+      const c = Math.cos(T.ang), s = Math.sin(T.ang);
+      return (x, y) => {
+        const lx = ((x - T.ax) * c + (y - T.ay) * s) * T.sx, ly = (-(x - T.ax) * s + (y - T.ay) * c) * T.sy;
+        return [T.ax + lx * c - ly * s, T.ay + lx * s + ly * c];
+      };
+    }
+    if (T.type === 'rot') {
+      const c = Math.cos(T.d), s = Math.sin(T.d);
+      return (x, y) => [T.cx + (x - T.cx) * c - (y - T.cy) * s, T.cy + (x - T.cx) * s + (y - T.cy) * c];
+    }
+    return (x, y) => [x + T.dx, y + T.dy];
+  }
+
+  MB.transform = function (o, T) {
+    const map = mapper(T);
+    const scaling = T.type === 'scale';
+    const uni = scaling ? (Math.abs(T.sx - T.sy) < 1e-9 ? Math.abs(T.sx) : 0) : 1; // 0 = stretched
+    const n = { ...o };
+    switch (o.t) {
+      case 'stroke': {
+        const p = new Array(o.pts.length);
+        for (let i = 0; i < p.length; i += 3) {
+          const q = map(o.pts[i], o.pts[i + 1]);
+          p[i] = q[0]; p[i + 1] = q[1]; p[i + 2] = o.pts[i + 2];
+        }
+        n.pts = p;
+        if (uni) n.size = o.size * uni;
+        break;
+      }
+      case 'line': case 'arrow': case 'darrow': case 'elbow': case 'earrow': {
+        const a = map(o.x1, o.y1), b = map(o.x2, o.y2);
+        n.x1 = a[0]; n.y1 = a[1]; n.x2 = b[0]; n.y2 = b[1];
+        if (uni) n.size = o.size * uni;
+        break;
+      }
+      default: {
+        const c0 = MB.center(o);
+        const [cx, cy] = map(c0[0], c0[1]);
+        let fx = 1, fy = 1;
+        if (scaling) {
+          if (uni) fx = fy = uni;
+          else {
+            const d = Math.abs(Math.sin((o.rot || 0) - T.ang));
+            if (d < 1e-3) { fx = Math.abs(T.sx); fy = Math.abs(T.sy); } // same axes
+            else if (d > 0.999) { fx = Math.abs(T.sy); fy = Math.abs(T.sx); } // quarter turn
+            else fx = fy = Math.sqrt(Math.abs(T.sx * T.sy));
+          }
+        }
+        if (T.type === 'rot' && o.t !== 'blur' && o.t !== 'stamp') n.rot = (o.rot || 0) + T.d;
+        const f = Math.sqrt(fx * fy);
+        if (o.x1 !== undefined) {
+          // box shapes and blur
+          const hw = (Math.abs(o.x2 - o.x1) / 2) * fx, hh = (Math.abs(o.y2 - o.y1) / 2) * fy;
+          n.x1 = cx - hw; n.x2 = cx + hw; n.y1 = cy - hh; n.y2 = cy + hh;
+          if (o.size && fx === fy) n.size = o.size * fx;
+        } else switch (o.t) {
+          case 'glyph':
+            n.s = o.s * f; n.x = cx; n.y = cy;
+            break;
+          case 'image':
+            n.w = o.w * fx; n.h = o.h * fy; n.x = cx - n.w / 2; n.y = cy - n.h / 2;
+            break;
+          case 'text': {
+            const L = layoutText(o);
+            n.fs = o.fs * f;
+            if (o.note) n.nw = o.nw * f;
+            n.x = cx - (L.w * f) / 2; n.y = cy - (L.h * f) / 2;
+            break;
+          }
+          case 'stamp':
+            n.r = o.r * f; n.x = cx; n.y = cy;
+            break;
+        }
+      }
+    }
+    return n;
+  };
+
+  // ---- eraser: cut a stroke where the eraser circle touches it -------------
+  // Returns null when untouched, otherwise the surviving pieces (maybe none).
+  MB.eraseStroke = function (o, x, y, r) {
+    const p = o.pts, n = p.length / 3;
+    const rr = r + o.size / 2;
+    const dead = new Uint8Array(n);
+    let any = false;
+    for (let i = 0; i < n; i++) {
+      if (Math.hypot(p[i * 3] - x, p[i * 3 + 1] - y) <= rr) { dead[i] = 1; any = true; }
+      if (i < n - 1 && segDist(x, y, p[i * 3], p[i * 3 + 1], p[i * 3 + 3], p[i * 3 + 4]) <= rr) { dead[i] = dead[i + 1] = 1; any = true; }
+    }
+    if (!any) return null;
+    const out = [];
+    let run = [];
+    for (let i = 0; i <= n; i++) {
+      if (i < n && !dead[i]) run.push(p[i * 3], p[i * 3 + 1], p[i * 3 + 2]);
+      else { if (run.length >= 6) out.push({ ...o, pts: run }); run = []; }
+    }
+    return out;
+  };
+
+  // ---- ink-to-shape ------------------------------------------------------
+  MB.recognize = function (pts) {
+    const n = pts.length / 3;
+    if (n < 6) return null;
+    let L = 0, x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const x = pts[i * 3], y = pts[i * 3 + 1];
+      if (i) L += Math.hypot(x - pts[i * 3 - 3], y - pts[i * 3 - 2]);
+      x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+    }
+    if (L < 30) return null;
+    const sx = pts[0], sy = pts[1], ex = pts[(n - 1) * 3], ey = pts[(n - 1) * 3 + 1];
+    const d = Math.hypot(ex - sx, ey - sy);
+    if (d / L > 0.94) {
+      let x2 = ex, y2 = ey;
+      const ang = Math.abs((Math.atan2(ey - sy, ex - sx) * 180) / Math.PI);
+      if (ang < 4 || ang > 176) y2 = sy;
+      else if (Math.abs(ang - 90) < 4) x2 = sx;
+      return { t: 'line', x1: sx, y1: sy, x2, y2 };
+    }
+    if (d > Math.max(24, L * 0.14)) return null;
+    const w = x1 - x0, h = y1 - y0;
+    if (w < 16 || h < 16) return null;
+    const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+    let ee = 0, er = 0;
+    for (let i = 0; i < n; i++) {
+      const x = pts[i * 3], y = pts[i * 3 + 1];
+      ee += Math.abs(Math.hypot((x - cx) / (w / 2), (y - cy) / (h / 2)) - 1);
+      er += Math.min(Math.abs(x - x0), Math.abs(x - x1), Math.abs(y - y0), Math.abs(y - y1)) / Math.min(w, h);
+    }
+    ee /= n; er /= n;
+    if (er < 0.06 && er * 2.2 < ee) return { t: 'rect', x1: x0, y1: y0, x2: x1, y2: y1 };
+    if (ee < 0.13) return { t: 'ellipse', x1: x0, y1: y0, x2: x1, y2: y1 };
+    if (er < 0.09) return { t: 'rect', x1: x0, y1: y0, x2: x1, y2: y1 };
+    return null;
+  };
+})();

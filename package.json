@@ -1,0 +1,57 @@
+{
+  "name": "multiboard",
+  "productName": "MultiBoard",
+  "version": "0.2.0",
+  "description": "Screen annotation, zoom, capture, recording and whiteboard in one tool",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win nsis portable",
+    "pack": "electron-builder --win dir"
+  },
+  "license": "UNLICENSED",
+  "private": true,
+  "devDependencies": {
+    "electron": "^45.3.1",
+    "electron-builder": "^26.18.0"
+  },
+  "author": "MultiBoard",
+  "build": {
+    "appId": "com.multiboard.app",
+    "productName": "MultiBoard",
+    "copyright": "MultiBoard",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "src/*.ps1"
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "icon": "build/icon.ico",
+      "signExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "MultiBoard"
+    },
+    "portable": {
+      "artifactName": "MultiBoard-portable-${version}.exe"
+    },
+    "electronLanguages": [
+      "en-US",
+      "he"
+    ]
+  }
+}

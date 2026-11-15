@@ -1,0 +1,750 @@
+'use strict';
+const { app, BrowserWindow, globalShortcut, ipcMain, screen, desktopCapturer, Tray, Menu, nativeImage, clipboard, ClipboardItem, dialog, shell } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const { spawn } = require('child_process');
+const helper = require('./helper');
+const I18N = require('./i18n');
+
+const selfTestDir = (process.argv.find((a) => a.startsWith('--selftest=')) || '').split('=')[1] || '';
+if (selfTestDir) app.setPath('userData', path.join(selfTestDir, 'userdata'));
+else if (process.env.MB_USERDATA) app.setPath('userData', process.env.MB_USERDATA); // a separate copy for testing
+for (const sw of String(process.env.MB_SWITCHES || '').split(';').filter(Boolean)) { const i = sw.indexOf('='); if (i < 0) app.commandLine.appendSwitch(sw); else app.commandLine.appendSwitch(sw.slice(0, i), sw.slice(i + 1)); } // testing aid
+
+// Every action that can have a global shortcut: [label, command sent to the window, default key]
+const COMMANDS = {
+  draw: ['Draw on the screen (on / off)', 'draw', 'Ctrl+2'],
+  zoom: ['Zoom the screen', 'zoom', 'Ctrl+1'],
+  liveZoom: ['Live zoom (the screen keeps moving)', 'livezoom', 'Ctrl+7'],
+  board: ['Whiteboard (on / off)', 'board', 'Ctrl+4'],
+  whiteboard: ['White board', 'whiteboard', ''],
+  blackboard: ['Black board', 'blackboard', ''],
+  eye: ['Hide / show all ink', 'eye', ''],
+  toggleVisible: ['Hide / show MultiBoard completely', '', 'Alt+Shift+H'],
+  snip: ['Capture region (uses the output setting)', 'snip', 'Ctrl+6'],
+  snipSave: ['Capture region to a file', 'snip-save', 'Ctrl+Shift+6'],
+  captureFull: ['Capture full screen', 'capture-full', 'PrintScreen'],
+  captureRegion: ['Capture region (second key)', 'snip', 'Shift+PrintScreen'],
+  captureWindow: ['Capture a window', 'capture-window', ''],
+  captureFixed: ['Capture fixed-size region', 'capture-fixed', ''],
+  captureFreehand: ['Capture freehand shape', 'capture-free', ''],
+  captureRepeat: ['Repeat last capture', 'capture-repeat', ''],
+  captureActive: ['Capture the active window', 'capture-active', ''],
+  captureControl: ['Capture a window control (hover and press Enter)', 'capture-control', ''],
+  captureScroll: ['Scrolling capture (pick the area that scrolls)', 'capture-scroll', ''],
+  recordRegion: ['Record a region of the screen', 'record-region', ''],
+  webcam: ['Webcam bubble (on / off)', 'webcam', ''],
+  demoType: ['DemoType: type the next prepared text', 'demotype', 'Ctrl+8'],
+  mirror: ['DemoMirror: show this screen on another monitor', 'mirror', ''],
+  colorPicker: ['Colour picker', 'color-pick', ''],
+  colorPalette: ['Colour palette', 'palette', ''],
+  magnifier: ['Magnifier', 'magnifier', ''],
+  ruler: ['Ruler', 'ruler', ''],
+  protractor: ['Protractor', 'protractor', ''],
+  crosshair: ['Crosshair & measure', 'crosshair', ''],
+  spotlight: ['Spotlight', 'spot', ''],
+  record: ['Record the screen (start / stop)', 'record', 'Ctrl+5'],
+  pause: ['Pause / resume recording', 'pause', ''],
+  timer: ['Break timer', 'timer', 'Ctrl+3'],
+  screens: ['Choose which screen to draw on', 'screens', ''],
+  settings: ['Settings', 'settings', ''],
+};
+
+function defaults() {
+  const hotkeys = {};
+  for (const [k, v] of Object.entries(COMMANDS)) hotkeys[k] = v[2];
+  return {
+    hotkeys,
+    general: { mode: 'ask', lang: 'auto', sleepWhenIdle: false, sleepAfter: 60, liteToolbar: true, startWithWindows: false, displayId: null, toolbar: { orient: 'v', dock: 'float', mini: false } },
+    capture: { output: 'ask', cursor: false, alwaysCopy: true, darken: true, delay: 0, sound: false, loupe: true, loupeZoom: 8, loupeGrid: true },
+    file: {
+      pattern: '%y-%m-%d %h %n %s', format: 'png', autoSave: false,
+      folder: path.join(app.getPath('pictures'), 'MultiBoard'),
+      jpegQuality: 92, webpQuality: 90, external: '', externalArgs: '',
+    },
+  };
+}
+
+let win = null;
+let tray = null;
+let settings = null;
+let failedHotkeys = [];
+let rec = null;
+let mirrorWin = null;
+let counter = 1;
+
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+const p2 = (n) => String(n).padStart(2, '0');
+const stamp = () => {
+  const d = new Date();
+  return `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
+};
+function fileName(ext) {
+  const d = new Date();
+  const map = {
+    y: d.getFullYear(), m: p2(d.getMonth() + 1), d: p2(d.getDate()), h: p2(d.getHours()), n: p2(d.getMinutes()), s: p2(d.getSeconds()),
+    c: String(counter++).padStart(3, '0'), u: os.userInfo().username, w: os.hostname(), t: Math.floor(d.getTime() / 1000),
+  };
+  let name = String(settings.file.pattern || '%y-%m-%d %h %n %s').replace(/%([ymdhnscuwt])/g, (_m, k) => map[k]);
+  name = name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim() || 'capture';
+  return name + '.' + ext;
+}
+
+const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
+function merge(base, extra) {
+  if (!extra || typeof extra !== 'object') return base;
+  for (const k of Object.keys(base)) {
+    if (extra[k] === undefined) continue;
+    if (base[k] && typeof base[k] === 'object' && !Array.isArray(base[k])) merge(base[k], extra[k]);
+    else base[k] = extra[k];
+  }
+  return base;
+}
+function loadSettings() {
+  settings = defaults();
+  try { merge(settings, JSON.parse(fs.readFileSync(settingsFile(), 'utf8'))); } catch { /* first run */ }
+  saveSettings();
+}
+function saveSettings() {
+  try {
+    fs.mkdirSync(path.dirname(settingsFile()), { recursive: true });
+    fs.writeFileSync(settingsFile(), JSON.stringify(settings, null, 2));
+  } catch { /* keep running with in-memory settings */ }
+}
+
+// The drawing window can be closed while nothing is on screen ("free memory when idle") and is
+// rebuilt on the next shortcut or tray click; commands wait until the new window is ready.
+let windowReady = false;
+let sleeping = false;
+const pendingCmds = [];
+function send(name, arg) {
+  if (!win || win.isDestroyed()) { pendingCmds.push([name, arg]); if (!win && !selfTestDir) createWindow(); return; }
+  if (!windowReady) { pendingCmds.push([name, arg]); return; }
+  if (!win.isVisible()) win.show();
+  win.webContents.send('command', name, arg);
+}
+function toggleVisible() {
+  if (!win) { createWindow(); return; }
+  if (win.isVisible()) win.hide();
+  else win.show();
+}
+
+function registerHotkeys() {
+  globalShortcut.unregisterAll();
+  failedHotkeys = [];
+  for (const [name, def] of Object.entries(COMMANDS)) {
+    const acc = settings.hotkeys[name];
+    if (!acc) continue;
+    const fn = name === 'toggleVisible' ? toggleVisible : () => send(def[1]);
+    let ok = false;
+    try { ok = globalShortcut.register(acc, fn); } catch { ok = false; }
+    if (!ok) failedHotkeys.push(acc);
+  }
+}
+function applyStartup() {
+  if (selfTestDir) return;
+  try {
+    app.setLoginItemSettings({ openAtLogin: !!settings.general.startWithWindows, path: process.execPath, args: app.isPackaged ? [] : [app.getAppPath()] });
+  } catch { /* not supported here */ }
+}
+
+function makeIcon() {
+  const n = 32;
+  const b = Buffer.alloc(n * n * 4);
+  for (let y = 0; y < n; y++) {
+    for (let x = 0; x < n; x++) {
+      const d = Math.hypot(x - 15.5, y - 15.5);
+      if (d > 15) continue;
+      const i = (y * n + x) * 4;
+      const pen = Math.abs(x + y - 31) < 2.6 && x > 8 && x < 24;
+      b[i] = pen ? 255 : 0xff; // B
+      b[i + 1] = pen ? 255 : 0x84; // G
+      b[i + 2] = pen ? 255 : 0x0a; // R
+      b[i + 3] = 255;
+    }
+  }
+  return nativeImage.createFromBitmap(b, { width: n, height: n });
+}
+
+// ---- displays ---------------------------------------------------------------
+function currentDisplay() {
+  return screen.getDisplayMatching(win.getBounds());
+}
+function moveToDisplay(d) {
+  if (!win || !d) return;
+  win.setBounds(d.bounds);
+  settings.general.displayId = d.id;
+  saveSettings();
+}
+function startDisplay() {
+  const all = screen.getAllDisplays();
+  return all.find((d) => d.id === settings.general.displayId) || screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+}
+
+async function grabDisplay(display) {
+  const sf = display.scaleFactor || 1;
+  const sources = await desktopCapturer.getSources({
+    types: ['screen'],
+    thumbnailSize: { width: Math.round(display.size.width * sf), height: Math.round(display.size.height * sf) },
+  });
+  const src = sources.find((s) => s.display_id === String(display.id)) || sources[0];
+  return src.thumbnail;
+}
+
+// The overlay may not cover the whole display (Windows keeps it off the taskbar),
+// so cut the screenshot down to exactly the area the window covers.
+async function grabWindowArea() {
+  const d = currentDisplay();
+  const img = await grabDisplay(d);
+  const size = img.getSize();
+  const fx = size.width / d.bounds.width, fy = size.height / d.bounds.height;
+  const b = win.getBounds();
+  const x = Math.max(0, Math.round((b.x - d.bounds.x) * fx)), y = Math.max(0, Math.round((b.y - d.bounds.y) * fy));
+  const w = Math.min(size.width - x, Math.round(b.width * fx)), h = Math.min(size.height - y, Math.round(b.height * fy));
+  if (x === 0 && y === 0 && w === size.width && h === size.height) return img;
+  return img.crop({ x, y, width: w, height: h });
+}
+
+function createWindow() {
+  const d = startDisplay();
+  win = new BrowserWindow({
+    x: d.bounds.x,
+    y: d.bounds.y,
+    width: d.bounds.width,
+    height: d.bounds.height,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    hasShadow: false,
+    alwaysOnTop: true,
+    show: false,
+    title: 'MultiBoard',
+    icon: makeIcon(),
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+  win.setAlwaysOnTop(true, 'screen-saver');
+  win.setMenu(null);
+  win.loadFile(path.join(__dirname, 'app', 'index.html'));
+  win.once('ready-to-show', () => {
+    win.setIgnoreMouseEvents(true, { forward: true });
+    win.showInactive();
+  });
+  win.on('closed', () => {
+    win = null; windowReady = false;
+    if (sleeping) { sleeping = false; return; }
+    app.quit();
+  });
+
+  if (selfTestDir) runSelfTest();
+}
+
+function runSelfTest() {
+  const log = [];
+  win.webContents.on('console-message', (e) => {
+    log.push(`[${e.level}] ${e.message} (${path.basename(String(e.sourceId))}:${e.lineNumber})`);
+  });
+  win.webContents.once('did-finish-load', async () => {
+    const results = {};
+    try {
+      await delay(900);
+      for (const stage of ['screen', 'flyout', 'board', 'select', 'shapes', 'tools', 'palette', 'settings', 'hbar', 'newtools', 'menus', 'menus2', 'dialogs', 'mirror']) {
+        results[stage] = await win.webContents.executeJavaScript(`MB.selfTest(${JSON.stringify(stage)})`);
+        await delay(450);
+        const img = await win.webContents.capturePage();
+        fs.writeFileSync(path.join(selfTestDir, stage + '.png'), img.toPNG());
+      }
+    } catch (err) {
+      results.fatal = String((err && err.stack) || err);
+    }
+    fs.writeFileSync(path.join(selfTestDir, 'results.json'), JSON.stringify({ results, log }, null, 2));
+    app.exit(0);
+  });
+}
+
+function createTray() {
+  if (tray) tray.destroy();
+  tray = new Tray(makeIcon());
+  tray.setToolTip('MultiBoard');
+  const hk = settings.hotkeys;
+  const he = settings.general.lang === 'he' || (settings.general.lang !== 'en' && I18N.isHebrewLocale(app.getLocale()));
+  const T = (l) => (he ? I18N.translate(l) : l);
+  const item = (label, fn, key) => ({ label: key ? `${T(label)}\t${key}` : T(label), click: fn });
+  tray.setContextMenu(Menu.buildFromTemplate([
+    item('Draw on screen', () => send('draw'), hk.draw),
+    item('Zoom', () => send('zoom'), hk.zoom),
+    item('Whiteboard', () => send('board'), hk.board),
+    { type: 'separator' },
+    item('Capture region', () => send('snip'), hk.snip),
+    item('Capture full screen', () => send('capture-full'), hk.captureFull),
+    item('Capture window…', () => send('capture-window'), hk.captureWindow),
+    item('Repeat last capture', () => send('capture-repeat'), hk.captureRepeat),
+    item('Capture the active window', () => send('capture-active'), hk.captureActive),
+    item('Scrolling capture…', () => send('capture-scroll'), hk.captureScroll),
+    item('Colour picker', () => send('color-pick'), hk.colorPicker),
+    item('Magnifier', () => send('magnifier'), hk.magnifier),
+    { type: 'separator' },
+    item('Record screen (start / stop)', () => send('record'), hk.record),
+    item('Record a region…', () => send('record-region'), hk.recordRegion),
+    item('Webcam bubble', () => send('webcam'), hk.webcam),
+    item('Break timer', () => send('timer'), hk.timer),
+    item('DemoType — type prepared text', () => send('demotype'), hk.demoType),
+    item('DemoMirror — show on another screen', () => send('mirror'), hk.mirror),
+    { type: 'separator' },
+    item('Choose screen…', () => send('screens'), hk.screens),
+    item('Settings…', () => send('settings'), hk.settings),
+    item('Show / hide', toggleVisible, hk.toggleVisible),
+    { type: 'separator' },
+    item('Quit', () => app.quit()),
+  ]));
+  tray.on('click', () => send('draw'));
+}
+
+// ---- click-through ---------------------------------------------------------
+// While clicks pass through to the desktop, the window gets no reliable mouse
+// events of its own, so the main process watches the cursor and switches the
+// window back to "catch clicks" whenever it is over the toolbar or a menu.
+let passMode = true;
+let uiRects = [];
+let overUi = false;
+function pollCursor() {
+  if (!passMode || !win || win.isDestroyed() || !win.isVisible()) return;
+  const p = screen.getCursorScreenPoint();
+  const b = win.getBounds();
+  const x = p.x - b.x, y = p.y - b.y, m = 6;
+  const over = uiRects.some((r) => x >= r.x - m && y >= r.y - m && x <= r.x + r.w + m && y <= r.y + r.h + m);
+  if (over !== overUi) {
+    overUi = over;
+    if (over) win.setIgnoreMouseEvents(false);
+    else win.setIgnoreMouseEvents(true, { forward: true });
+  }
+}
+
+// ---- boards on disk ---------------------------------------------------------
+const boardsDir = () => path.join(app.getPath('userData'), 'boards');
+const boardFile = (id) => path.join(boardsDir(), id + '.json');
+const indexFile = () => path.join(boardsDir(), 'index.json');
+const validId = (id) => typeof id === 'string' && /^[a-z0-9]{1,40}$/.test(id);
+async function readIndex() {
+  try { return JSON.parse(await fs.promises.readFile(indexFile(), 'utf8')); } catch { /* fall through */ }
+  await fs.promises.mkdir(boardsDir(), { recursive: true });
+  const index = [];
+  try {
+    // carry over the single board of the first version
+    const old = await fs.promises.readFile(path.join(app.getPath('userData'), 'board.json'), 'utf8');
+    const id = 'b' + Date.now().toString(36);
+    await fs.promises.writeFile(boardFile(id), old, 'utf8');
+    index.push({ id, name: 'Board 1', updated: Date.now(), thumb: '' });
+  } catch { /* nothing to migrate */ }
+  await writeIndex(index);
+  return index;
+}
+async function writeIndex(index) {
+  const tmp = indexFile() + '.tmp';
+  await fs.promises.writeFile(tmp, JSON.stringify(index), 'utf8');
+  await fs.promises.rename(tmp, indexFile());
+}
+
+async function imagePage(html, fn) {
+  const tmp = path.join(app.getPath('temp'), `multiboard-${Date.now()}.html`);
+  await fs.promises.writeFile(tmp, html, 'utf8');
+  const w = new BrowserWindow({ show: false, webPreferences: { javascript: false } });
+  try {
+    await w.loadFile(tmp);
+    return await fn(w);
+  } finally {
+    w.destroy();
+    fs.promises.unlink(tmp).catch(() => {});
+  }
+}
+const pagesHtml = (pages) => {
+  const imgs = pages.filter((p) => typeof p === 'string' && p.startsWith('data:image/')).map((p) => `<div class="p"><img src="${p}"></div>`).join('');
+  return `<!doctype html><meta charset="utf-8"><style>@page{size:A4 landscape;margin:8mm}html,body{margin:0}.p{height:190mm;display:flex;align-items:center;justify-content:center;page-break-after:always}.p:last-child{page-break-after:auto}img{max-width:100%;max-height:100%}</style>${imgs}`;
+};
+
+function registerIpc() {
+  setInterval(pollCursor, 35);
+  ipcMain.handle('ui-rects', (_e, rects) => {
+    uiRects = Array.isArray(rects) ? rects : [];
+  });
+
+  // ---- settings
+  ipcMain.handle('settings-get', () => ({
+    settings, failed: failedHotkeys, locale: app.getLocale(),
+    commands: Object.entries(COMMANDS).map(([id, v]) => ({ id, label: v[0], def: v[2] })),
+  }));
+  ipcMain.handle('settings-set', (_e, next) => {
+    merge(settings, next);
+    if (next && next.hotkeys) for (const k of Object.keys(COMMANDS)) if (typeof next.hotkeys[k] === 'string') settings.hotkeys[k] = next.hotkeys[k];
+    saveSettings();
+    if (!selfTestDir) { registerHotkeys(); createTray(); }
+    applyStartup();
+    return { settings, failed: failedHotkeys };
+  });
+  ipcMain.handle('settings-reset', () => {
+    const keepDisplay = settings.general.displayId;
+    settings = defaults();
+    settings.general.displayId = keepDisplay;
+    saveSettings();
+    if (!selfTestDir) { registerHotkeys(); createTray(); }
+    applyStartup();
+    return { settings, failed: failedHotkeys };
+  });
+  ipcMain.handle('pick-folder', async () => {
+    const r = await dialog.showOpenDialog(win, { properties: ['openDirectory', 'createDirectory'] });
+    return r.canceled ? null : r.filePaths[0];
+  });
+  ipcMain.handle('pick-program', async () => {
+    const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name: 'Programs', extensions: ['exe', 'bat', 'cmd'] }] });
+    return r.canceled ? null : r.filePaths[0];
+  });
+
+  // ---- displays
+  ipcMain.handle('displays', async () => {
+    const all = screen.getAllDisplays();
+    const cur = currentDisplay();
+    let sources = [];
+    try { sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 320, height: 200 } }); } catch { /* no thumbnails */ }
+    return all.map((d, i) => {
+      const s = sources.find((x) => x.display_id === String(d.id));
+      return {
+        id: d.id, n: i + 1, w: Math.round(d.size.width * d.scaleFactor), h: Math.round(d.size.height * d.scaleFactor),
+        primary: d.id === screen.getPrimaryDisplay().id, current: d.id === cur.id, thumb: s ? s.thumbnail.toDataURL() : '',
+      };
+    });
+  });
+  ipcMain.handle('set-display', (_e, id) => moveToDisplay(screen.getAllDisplays().find((d) => d.id === id)));
+
+  // ---- boards
+  ipcMain.handle('boards-list', () => readIndex());
+  ipcMain.handle('board-read', async (_e, id) => {
+    if (!validId(id)) return null;
+    try { return await fs.promises.readFile(boardFile(id), 'utf8'); } catch { return null; }
+  });
+  ipcMain.handle('board-write', async (_e, id, json, meta) => {
+    if (!validId(id)) return;
+    await fs.promises.mkdir(boardsDir(), { recursive: true });
+    const tmp = boardFile(id) + '.tmp';
+    await fs.promises.writeFile(tmp, json, 'utf8');
+    await fs.promises.rename(tmp, boardFile(id));
+    const index = await readIndex();
+    let e = index.find((b) => b.id === id);
+    if (!e) { e = { id }; index.push(e); }
+    Object.assign(e, { name: String((meta && meta.name) || e.name || 'Board'), thumb: (meta && meta.thumb) || e.thumb || '', updated: Date.now() });
+    await writeIndex(index);
+  });
+  ipcMain.handle('board-meta', async (_e, id, meta) => {
+    const index = await readIndex();
+    const e = index.find((b) => b.id === id);
+    if (e && meta && meta.name) { e.name = String(meta.name).slice(0, 80); await writeIndex(index); }
+  });
+  ipcMain.handle('board-delete', async (_e, id) => {
+    if (!validId(id)) return;
+    await writeIndex((await readIndex()).filter((b) => b.id !== id));
+    try { await fs.promises.unlink(boardFile(id)); } catch { /* already gone */ }
+  });
+
+  ipcMain.handle('export-pdf', async (_e, pages) => {
+    const r = await dialog.showSaveDialog(win, {
+      defaultPath: path.join(app.getPath('documents'), `Board-${stamp()}.pdf`),
+      filters: [{ name: 'PDF document', extensions: ['pdf'] }],
+    });
+    if (r.canceled || !r.filePath) return null;
+    await imagePage(pagesHtml(pages), async (w) => {
+      const pdf = await w.webContents.printToPDF({ landscape: true, pageSize: 'A4', printBackground: true, preferCSSPageSize: true });
+      await fs.promises.writeFile(r.filePath, pdf);
+    });
+    return r.filePath;
+  });
+  ipcMain.handle('print-images', (_e, pages) => imagePage(pagesHtml(pages), (w) => new Promise((res) => {
+    w.webContents.print({ printBackground: true, landscape: true }, (ok) => res(ok));
+  })));
+
+  ipcMain.handle('interactive', (_e, on) => {
+    if (!win) return;
+    passMode = !on;
+    overUi = false;
+    if (on) {
+      win.setIgnoreMouseEvents(false);
+      win.setFocusable(true);
+      win.setAlwaysOnTop(true, 'screen-saver');
+      win.focus();
+    } else {
+      win.setIgnoreMouseEvents(true, { forward: true });
+      win.blur();
+      win.setFocusable(false);
+      win.setAlwaysOnTop(true, 'screen-saver');
+    }
+  });
+
+  // keep the overlay out of screen captures (needed while it shows a live picture of the screen itself)
+  ipcMain.handle('protect', (_e, on) => { if (win) win.setContentProtection(!!on); });
+
+  ipcMain.handle('cursor-pos', () => {
+    const p = screen.getCursorScreenPoint();
+    const b = win.getBounds();
+    return { x: p.x - b.x, y: p.y - b.y };
+  });
+
+  ipcMain.handle('capture-screen', async () => (await grabWindowArea()).toPNG());
+
+  ipcMain.handle('list-windows', async () => {
+    const sources = await desktopCapturer.getSources({ types: ['window'], thumbnailSize: { width: 320, height: 200 } });
+    return sources
+      .filter((s) => s.name !== 'MultiBoard' && !s.thumbnail.isEmpty())
+      .map((s) => ({ id: s.id, name: s.name, thumb: s.thumbnail.toDataURL() }));
+  });
+
+  ipcMain.handle('capture-window', async (_e, id) => {
+    const d = currentDisplay();
+    const sf = d.scaleFactor || 1;
+    const sources = await desktopCapturer.getSources({
+      types: ['window'],
+      thumbnailSize: { width: Math.round(d.size.width * sf), height: Math.round(d.size.height * sf) },
+    });
+    const s = sources.find((x) => x.id === id);
+    return s && !s.thumbnail.isEmpty() ? s.thumbnail.toPNG() : null;
+  });
+
+  // ---- saving pictures. The window encodes (png / jpg / webp); main only writes.
+  const FILTERS = { png: { name: 'PNG image', extensions: ['png'] }, jpg: { name: 'JPEG image', extensions: ['jpg'] }, webp: { name: 'WebP image', extensions: ['webp'] } };
+  ipcMain.handle('save-image', async (_e, buf, ext) => {
+    ext = FILTERS[ext] ? ext : 'png';
+    const r = await dialog.showSaveDialog(win, {
+      defaultPath: path.join(app.getPath('pictures'), fileName(ext)),
+      filters: [FILTERS[ext]],
+    });
+    if (r.canceled || !r.filePath) return null;
+    await fs.promises.writeFile(r.filePath, Buffer.from(buf));
+    return r.filePath;
+  });
+  ipcMain.handle('save-auto', async (_e, buf, ext) => {
+    ext = FILTERS[ext] ? ext : 'png';
+    await fs.promises.mkdir(settings.file.folder, { recursive: true });
+    const file = path.join(settings.file.folder, fileName(ext));
+    await fs.promises.writeFile(file, Buffer.from(buf));
+    return file;
+  });
+  ipcMain.handle('save-many', async (_e, bufs, ext) => {
+    ext = FILTERS[ext] ? ext : 'png';
+    const r = await dialog.showOpenDialog(win, { title: 'Choose a folder for the pictures', properties: ['openDirectory', 'createDirectory'] });
+    if (r.canceled || !r.filePaths[0]) return null;
+    const base = `Pages-${stamp()}`;
+    for (let i = 0; i < bufs.length; i++) await fs.promises.writeFile(path.join(r.filePaths[0], `${base}-${p2(i + 1)}.${ext}`), Buffer.from(bufs[i]));
+    return r.filePaths[0];
+  });
+  ipcMain.handle('open-with', async (_e, buf, ext) => {
+    const file = path.join(app.getPath('temp'), fileName(FILTERS[ext] ? ext : 'png'));
+    await fs.promises.writeFile(file, Buffer.from(buf));
+    const prog = settings.file.external;
+    if (prog) {
+      const args = String(settings.file.externalArgs || '').split(' ').filter(Boolean);
+      spawn(prog, [...args, file], { detached: true, stdio: 'ignore' }).unref();
+      return file;
+    }
+    const err = await shell.openPath(file);
+    if (err) throw new Error(err);
+    return file;
+  });
+
+  // ---- text recognition, using the OCR engine that ships with Windows
+  ipcMain.handle('ocr', async (_e, buf) => {
+    const img = path.join(app.getPath('temp'), `multiboard-ocr-${Date.now()}.png`);
+    await fs.promises.writeFile(img, Buffer.from(buf));
+    try {
+      const out = await new Promise((res, rej) => {
+        const ps = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'ocr.ps1').replace('app.asar' + path.sep, 'app.asar.unpacked' + path.sep), '-Path', img], { windowsHide: true });
+        let so = '', se = '';
+        ps.stdout.on('data', (d) => { so += d.toString('utf8'); });
+        ps.stderr.on('data', (d) => { se += d.toString('utf8'); });
+        ps.on('error', rej);
+        ps.on('close', (code) => (code === 0 ? res(so) : rej(new Error(se.split('\n')[0] || 'OCR failed'))));
+      });
+      return JSON.parse(out.trim() || '[]');
+    } finally {
+      fs.promises.unlink(img).catch(() => {});
+    }
+  });
+
+  // Electron 45 replaced clipboard.writeImage with the web-style ClipboardItem API
+  ipcMain.handle('copy-image', async (_e, buf) => {
+    await clipboard.write([new ClipboardItem({ 'image/png': new Blob([Buffer.from(buf)], { type: 'image/png' }) })]);
+  });
+  ipcMain.handle('copy-text', async (_e, text) => { await clipboard.writeText(String(text)); });
+
+  ipcMain.handle('save-board', async (_e, json) => {
+    const r = await dialog.showSaveDialog(win, {
+      defaultPath: path.join(app.getPath('documents'), `Project-${stamp()}.mboard`),
+      filters: [{ name: 'MultiBoard project', extensions: ['mboard'] }],
+    });
+    if (r.canceled || !r.filePath) return null;
+    await fs.promises.writeFile(r.filePath, json, 'utf8');
+    return r.filePath;
+  });
+
+  ipcMain.handle('open-board', async () => {
+    const r = await dialog.showOpenDialog(win, {
+      properties: ['openFile'],
+      filters: [{ name: 'MultiBoard project', extensions: ['mboard', 'json'] }],
+    });
+    if (r.canceled || !r.filePaths[0]) return null;
+    return fs.promises.readFile(r.filePaths[0], 'utf8');
+  });
+
+  ipcMain.handle('source-id', async () => {
+    const d = currentDisplay();
+    const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 1, height: 1 } });
+    const s = sources.find((x) => x.display_id === String(d.id)) || sources[0];
+    const b = win.getBounds();
+    return {
+      id: s.id, width: Math.round(d.size.width * d.scaleFactor), height: Math.round(d.size.height * d.scaleFactor),
+      // where the overlay sits inside that display, as fractions
+      ox: (b.x - d.bounds.x) / d.bounds.width, oy: (b.y - d.bounds.y) / d.bounds.height, fw: b.width / d.bounds.width, fh: b.height / d.bounds.height,
+    };
+  });
+
+  ipcMain.handle('rec-start', async (_e, ext) => {
+    const dir = path.join(app.getPath('videos'), 'MultiBoard');
+    await fs.promises.mkdir(dir, { recursive: true });
+    const file = path.join(dir, `Recording-${stamp()}.${ext === 'mp4' ? 'mp4' : 'webm'}`);
+    rec = { file, stream: fs.createWriteStream(file) };
+    return file;
+  });
+  ipcMain.handle('rec-chunk', (_e, buf) => {
+    if (rec) rec.stream.write(Buffer.from(buf));
+  });
+  ipcMain.handle('rec-stop', async () => {
+    if (!rec) return null;
+    const r = rec;
+    rec = null;
+    await new Promise((res) => r.stream.end(res));
+    return r.file;
+  });
+
+  // ---- helper-powered features (active window, window controls, scrolling capture, DemoType)
+  const toWinRect = (r, name) => {
+    const d = screen.screenToDipRect(null, { x: r.l, y: r.t, width: Math.max(1, r.r - r.l), height: Math.max(1, r.b - r.t) });
+    const b = win.getBounds();
+    return { x: d.x - b.x, y: d.y - b.y, w: d.width, h: d.height, name: name || r.name || '', type: r.type || '' };
+  };
+  const physPoint = (x, y) => { const b = win.getBounds(); return screen.dipToScreenPoint({ x: Math.round(b.x + x), y: Math.round(b.y + y) }); };
+  ipcMain.handle('win-active', async () => {
+    const r = await helper.call('fg');
+    return r && r.title ? toWinRect(r, r.title) : null;
+  });
+  const WC_KEYS = { Return: 'enter', Space: 'enter', Escape: 'esc', Up: 'up' };
+  const wcOff = () => { for (const k of Object.keys(WC_KEYS)) { try { globalShortcut.unregister(k); } catch { /* not registered */ } } };
+  ipcMain.handle('wc-start', async () => {
+    await helper.call('ping');
+    for (const [k, v] of Object.entries(WC_KEYS)) { try { globalShortcut.register(k, () => send('wc-key', v)); } catch { /* key in use */ } }
+  });
+  ipcMain.handle('wc-stop', () => { wcOff(); });
+  ipcMain.handle('wc-at', async () => {
+    const c = screen.getCursorScreenPoint(), p = screen.dipToScreenPoint(c);
+    const r = await helper.call('at', p.x + ' ' + p.y, 4000);
+    return r && !r.error ? toWinRect(r) : null;
+  });
+  ipcMain.handle('wc-up', async () => {
+    const r = await helper.call('up', '', 4000);
+    return r && !r.error ? toWinRect(r) : null;
+  });
+  ipcMain.handle('scroll-step', async (_e, x, y, notches, dir) => {
+    const p = physPoint(x, y);
+    await helper.call('wheel', p.x + ' ' + p.y + ' ' + (dir < 0 ? 120 : -120) + ' ' + Math.max(1, notches | 0), 8000);
+  });
+  ipcMain.handle('type-text', async (_e, text, ms) => {
+    const t = String(text || '');
+    const m = Math.max(0, Math.min(400, ms | 0));
+    await helper.call('type', m + ' ' + Buffer.from(t, 'utf16le').toString('base64'), 20000 + t.length * (m + 12));
+  });
+  ipcMain.handle('helper-warm', () => helper.warm());
+
+  // ---- DemoMirror: a full-screen copy of one monitor on another
+  ipcMain.handle('mirror-start', async (_e, srcId, dstId, fit) => {
+    if (mirrorWin) { mirrorWin.destroy(); mirrorWin = null; }
+    const all = screen.getAllDisplays();
+    const src = all.find((d) => d.id === srcId), dst = all.find((d) => d.id === dstId);
+    if (!src || !dst || src.id === dst.id) throw new Error('Choose two different screens');
+    const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 1, height: 1 } });
+    const s = sources.find((x) => x.display_id === String(src.id));
+    if (!s) throw new Error('That screen cannot be captured');
+    mirrorWin = new BrowserWindow({
+      x: dst.bounds.x, y: dst.bounds.y, width: dst.bounds.width, height: dst.bounds.height,
+      frame: false, resizable: false, skipTaskbar: true, alwaysOnTop: true, backgroundColor: '#000000', show: false,
+      webPreferences: { contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
+    });
+    mirrorWin.setMenu(null);
+    mirrorWin.on('closed', () => { mirrorWin = null; if (win && !win.isDestroyed()) win.webContents.send('command', 'mirror-closed'); });
+    await mirrorWin.loadFile(path.join(__dirname, 'mirror.html'), { query: { id: s.id, fit: fit || 'fit' } });
+    mirrorWin.show();
+    return true;
+  });
+  ipcMain.handle('mirror-stop', () => { if (mirrorWin) mirrorWin.destroy(); mirrorWin = null; });
+  ipcMain.handle('mirror-state', () => !!mirrorWin);
+
+  ipcMain.handle('renderer-ready', () => {
+    windowReady = true;
+    for (const [n, a] of pendingCmds.splice(0)) send(n, a);
+  });
+  ipcMain.handle('sleep-window', () => {
+    if (!win || selfTestDir) return;
+    sleeping = true; windowReady = false;
+    win.destroy();
+  });
+
+  ipcMain.handle('show-item', (_e, file) => shell.showItemInFolder(String(file)));
+  ipcMain.handle('hide', () => win && win.hide());
+  ipcMain.handle('quit', () => app.quit());
+}
+
+if (!selfTestDir && !app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  // "MultiBoard --cmd=snip" drives the copy that is already running
+  const cliCommand = (argv) => {
+    const a = (argv || []).find((x) => String(x).startsWith('--cmd='));
+    if (!a) return false;
+    const cmd = a.slice(6);
+    if (cmd.startsWith('shot:')) {
+      if (win) win.webContents.capturePage().then((img) => fs.promises.writeFile(cmd.slice(5), img.toPNG())).catch(() => {});
+    } else if (cmd.startsWith('state:')) {
+      // diagnostics: what the window reports about itself
+      if (win) win.webContents.executeJavaScript('JSON.stringify({ errors: MB.errors, state: MB.x.state(), busy: MB.f.busy(), mode: MB.S.mode, toasts: [...document.querySelectorAll(".toast")].map((t) => t.textContent) })')
+        .then((j) => fs.promises.writeFile(cmd.slice(6), j)).catch((e) => fs.promises.writeFile(cmd.slice(6), String(e)));
+    } else if (cmd.startsWith('metrics:')) {
+      // how much memory each of the program's processes uses (KB)
+      fs.promises.writeFile(cmd.slice(8), JSON.stringify(app.getAppMetrics().map((m) => ({ type: m.type, ws: m.memory.workingSetSize, priv: m.memory.privateBytes || 0 })))).catch(() => {});
+    } else if (cmd === 'toggle-visible') toggleVisible();
+    else if (cmd.includes('@')) send(cmd.slice(0, cmd.indexOf('@')), cmd.slice(cmd.indexOf('@') + 1)); // e.g. --cmd=wc-key@enter
+    else send(cmd);
+    return true;
+  };
+  app.on('window-all-closed', () => { /* the tray keeps running while the window sleeps */ });
+  app.on('will-quit', () => helper.stop());
+  app.on('second-instance', (_e, argv) => { if (!cliCommand(argv)) send('draw'); });
+  app.whenReady().then(() => {
+    loadSettings();
+    registerIpc();
+    if (!selfTestDir) {
+      registerHotkeys();
+      createTray();
+    }
+    createWindow();
+    screen.on('display-metrics-changed', () => {
+      if (win) win.setBounds(currentDisplay().bounds);
+    });
+    screen.on('display-added', () => send('screens'));
+  });
+  app.on('will-quit', () => globalShortcut.unregisterAll());
+}

@@ -1,0 +1,18 @@
+'use strict';
+const { contextBridge, ipcRenderer } = require('electron');
+
+const CHANNELS = new Set([
+  'ui-rects', 'interactive', 'cursor-pos', 'capture-screen', 'list-windows', 'capture-window',
+  'save-image', 'save-auto', 'save-many', 'open-with', 'copy-image', 'copy-text', 'save-board', 'open-board',
+  'boards-list', 'board-read', 'board-write', 'board-meta', 'board-delete', 'export-pdf', 'print-images',
+  'settings-get', 'settings-set', 'settings-reset', 'pick-folder', 'pick-program', 'displays', 'set-display',
+  'ocr', 'protect', 'renderer-ready', 'sleep-window', 'win-active', 'wc-start', 'wc-stop', 'wc-at', 'wc-up', 'scroll-step', 'type-text', 'helper-warm', 'mirror-start', 'mirror-stop', 'mirror-state', 'source-id', 'rec-start', 'rec-chunk', 'rec-stop', 'show-item', 'hide', 'quit',
+]);
+
+contextBridge.exposeInMainWorld('api', {
+  invoke: (channel, ...args) => {
+    if (!CHANNELS.has(channel)) throw new Error('Blocked channel: ' + channel);
+    return ipcRenderer.invoke(channel, ...args);
+  },
+  onCommand: (cb) => ipcRenderer.on('command', (_e, name, arg) => cb(name, arg)),
+});
