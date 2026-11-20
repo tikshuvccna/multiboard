@@ -52,6 +52,7 @@
     "electronLanguages": [
       "en-US",
       "he"
-    ]
+    ],
+    "compression": "maximum"
   }
 }

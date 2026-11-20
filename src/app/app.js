@@ -1131,12 +1131,19 @@
   }
   function reportRects() {
     const rs = [];
-    if (S.hold > 0) { api.invoke('ui-rects', rs); return; }
+    if (S.hold > 0) { sendRects(rs); return; }
     for (const n of document.querySelectorAll('#toolbar:not([hidden]), .flyout:not([hidden]), .toast, .hitui:not([hidden])')) {
       const r = n.getBoundingClientRect();
       if (r.width && r.height) rs.push({ x: r.left, y: r.top, w: r.width, h: r.height });
     }
-    api.invoke('ui-rects', rs);
+    sendRects(rs);
+  }
+  // the periodic safety-net report only crosses to the main process when something moved
+  let lastRects = '';
+  function sendRects(rs) {
+    const j = JSON.stringify(rs);
+    if (j === lastRects) return;
+    lastRects = j; api.invoke('ui-rects', rs);
   }
   setInterval(reportRects, 600);
 
@@ -2545,8 +2552,13 @@
   });
 
   // colour, pen thickness and so on survive the window being closed to save memory
+  let lastPrefs = '';
   function savePrefs() {
-    try { localStorage.setItem('prefs', JSON.stringify({ color: S.color, fx: S.fx, sizes: S.sizes, shapeTool: S.shapeTool, tool: S.tool, fill: S.fill, assist: S.assist, mic: S.mic })); } catch { /* optional */ }
+    try {
+      const j = JSON.stringify({ color: S.color, fx: S.fx, sizes: S.sizes, shapeTool: S.shapeTool, tool: S.tool, fill: S.fill, assist: S.assist, mic: S.mic });
+      if (j === lastPrefs) return; // unchanged: skip the disk write
+      lastPrefs = j; localStorage.setItem('prefs', j);
+    } catch { /* optional */ }
   }
   function restorePrefs() {
     try {

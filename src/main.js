@@ -12,6 +12,9 @@ if (selfTestDir) app.setPath('userData', path.join(selfTestDir, 'userdata'));
 else if (process.env.MB_USERDATA) app.setPath('userData', process.env.MB_USERDATA); // a separate copy for testing
 for (const sw of String(process.env.MB_SWITCHES || '').split(';').filter(Boolean)) { const i = sw.indexOf('='); if (i < 0) app.commandLine.appendSwitch(sw); else app.commandLine.appendSwitch(sw.slice(0, i), sw.slice(i + 1)); } // testing aid
 
+// startup timing for tuning: MB_PERF=<file> appends seconds since process start
+const perf = (m) => { if (process.env.MB_PERF) try { fs.appendFileSync(process.env.MB_PERF, m + ' ' + process.uptime().toFixed(3) + '\n'); } catch {} };
+
 // Every action that can have a global shortcut: [label, command sent to the window, default key]
 const COMMANDS = {
   draw: ['Draw on the screen (on / off)', 'draw', 'Ctrl+2'],
@@ -320,6 +323,10 @@ let uiRects = [];
 let overUi = false;
 function pollCursor() {
   if (!passMode || !win || win.isDestroyed() || !win.isVisible()) return;
+  if (!uiRects.length) { // nothing to catch: no need to read the cursor 28 times a second
+    if (overUi) { overUi = false; win.setIgnoreMouseEvents(true, { forward: true }); }
+    return;
+  }
   const p = screen.getCursorScreenPoint();
   const b = win.getBounds();
   const x = p.x - b.x, y = p.y - b.y, m = 6;
@@ -694,6 +701,7 @@ function registerIpc() {
   ipcMain.handle('mirror-state', () => !!mirrorWin);
 
   ipcMain.handle('renderer-ready', () => {
+    perf('renderer-ready');
     windowReady = true;
     for (const [n, a] of pendingCmds.splice(0)) send(n, a);
   });
@@ -734,6 +742,7 @@ if (!selfTestDir && !app.requestSingleInstanceLock()) {
   app.on('will-quit', () => helper.stop());
   app.on('second-instance', (_e, argv) => { if (!cliCommand(argv)) send('draw'); });
   app.whenReady().then(() => {
+    perf('app-ready');
     loadSettings();
     registerIpc();
     if (!selfTestDir) {

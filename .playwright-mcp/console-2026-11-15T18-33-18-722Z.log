@@ -1,0 +1,94 @@
+[    3209ms] [ERROR] Executing inline event handler violates the following Content Security Policy directive 'script-src 'nonce-5uT1D-fti-aLvBDhKPyN9w' 'strict-dynamic' 'report-sample' 'unsafe-eval' 'unsafe-inline' https: http:'. Note that 'unsafe-inline' is ignored if either a hash or nonce value is present in the source list. The action has been blocked. @ https://www.google.com/search?q=10minutemail&oq=10mini&gs_lcrp=EgZjaHJvbWUqEQgBEAAYChgLGIMBGLEDGIAEMgYIABBFGDkyEQgBEAAYChgLGIMBGLEDGIAEMgsIAhAAGAoYCxiABDILCAMQABgKGAsYgAQyCwgEEAAYChgLGIAEMgsIBRAAGAoYCxiABDILCAYQABgKGAsYgAQyCwgHEAAYChgLGIAEMgsICBAAGAoYCxiABDIHCAkQABiABNIBCDE5MDJqMGo3qAIAsAIA&sourceid=chrome&source=chrome.ob&ie=UTF-8:1
+[    5205ms] [WARNING] [GPT] Slot.setTargeting is deprecated, use Slot.setConfig({targeting: ...}) instead.
+https://goo.gle/gpt-message#171 @ https://securepubads.g.doubleclick.net/pagead/managed/js/gpt/m202611050101/pubads_impl.js?cb=122882195:23
+[    5207ms] [WARNING] [GPT] PubAdsService.isInitialLoadDisabled is deprecated, use googletag.getConfig('disableInitialLoad') instead.
+https://goo.gle/gpt-message#200 @ https://securepubads.g.doubleclick.net/pagead/managed/js/gpt/m202611050101/pubads_impl.js?cb=122882195:23
+[    5660ms] [WARNING] [GPT] Using deprecated googletag.encryptedSignalProviders. Please use googletag.secureSignalProviders instead.
+https://goo.gle/gpt-message#155 @ https://securepubads.g.doubleclick.net/pagead/managed/js/gpt/m202611050101/pubads_impl.js?cb=122882195:23
+[    5662ms] [LOG] %cNovatiq: %c%s color:blue color:#997300 Novatiq core integration library version: 2.3.cdn @ https://cdn.fusion-platform.com/static/js/novatiq_gam_integration.min.js:1
+[    7729ms] [DIR] SyntaxError @ https://js.ad-score.com/score.min.js?pid=1000941&tt=g:2
+[    8024ms] [WARNING] The powerPreference option is currently ignored when calling requestAdapter() on Windows. See https://crbug.com/369219127 @ https://js.ad-score.com/score.min.js?pid=1000941&tt=g:2
+[    8104ms] [DIR] SyntaxError @ https://js.ad-score.com/score.min.js?pid=1000941&tt=g:2
+[    8286ms] [WARNING] The powerPreference option is currently ignored when calling requestAdapter() on Windows. See https://crbug.com/369219127 @ https://js.ad-score.com/score.min.js?pid=1000941&tt=g:2
+[   11810ms] [ERROR] Failed to load resource: the server responded with a status of 522 () @ https://perf.qinglanbaseanycast.com/500b-bench.jpg?t=1794767608439:1
+[   15307ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum-cust.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767613534:1
+[   21504ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum-mkt.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767620035:1
+[   21577ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767620226:1
+[   38562ms] [ERROR] Failed to load resource: net::ERR_NAME_NOT_RESOLVED @ https://sync.search.spotxchange.com/partner?adv_id=7025&gdpr=0&redir=https%3A%2F%2Fcm.g.doubleclick.net%2Fpixel%3Fgoogle_nid%3Dspotxchange_dbm%26google_hm%3D%24SPOTX_BASE64_USER_ID:1
+[   38715ms] [ERROR] Failed to load resource: net::ERR_NAME_NOT_RESOLVED @ https://sync.search.spotxchange.com/partner?adv_id=7025&gdpr=0&uid=CAESEMw5aKaDlkcL2vnoLnu32kA&google_cver=1:1
+[   38781ms] [DIR] SyntaxError @ https://js.ad-score.com/score.min.js?pid=1000941&tt=g:2
+[   38913ms] [WARNING] The powerPreference option is currently ignored when calling requestAdapter() on Windows. See https://crbug.com/369219127 @ https://js.ad-score.com/score.min.js?pid=1000941&tt=g:2
+[   38562ms] [ERROR] Failed to load resource: net::ERR_NAME_NOT_RESOLVED @ https://sync.search.spotxchange.com/partner?adv_id=7025&gdpr=0&redir=https%3A%2F%2Fcm.g.doubleclick.net%2Fpixel%3Fgoogle_nid%3Dspotxchange_dbm%26google_hm%3D%24SPOTX_BASE64_USER_ID:1
+[   38715ms] [ERROR] Failed to load resource: net::ERR_NAME_NOT_RESOLVED @ https://sync.search.spotxchange.com/partner?adv_id=7025&gdpr=0&uid=CAESEMw5aKaDlkcL2vnoLnu32kA&google_cver=1:1
+[   69423ms] [DIR] SyntaxError @ https://js.ad-score.com/score.min.js?pid=1000941&tt=g:2
+[   69552ms] [WARNING] The powerPreference option is currently ignored when calling requestAdapter() on Windows. See https://crbug.com/369219127 @ https://js.ad-score.com/score.min.js?pid=1000941&tt=g:2
+[   38562ms] [ERROR] Failed to load resource: net::ERR_NAME_NOT_RESOLVED @ https://sync.search.spotxchange.com/partner?adv_id=7025&gdpr=0&redir=https%3A%2F%2Fcm.g.doubleclick.net%2Fpixel%3Fgoogle_nid%3Dspotxchange_dbm%26google_hm%3D%24SPOTX_BASE64_USER_ID:1
+[   38715ms] [ERROR] Failed to load resource: net::ERR_NAME_NOT_RESOLVED @ https://sync.search.spotxchange.com/partner?adv_id=7025&gdpr=0&uid=CAESEMw5aKaDlkcL2vnoLnu32kA&google_cver=1:1
+[   71793ms] [WARNING] Origin not specified in model, cannot post loaded message to parent @ https://s0.2mdn.net/sadbundle/3014763218450553119/main.js:1
+[   71857ms] [LOG] frameInput {format: Object, text_VbZL20gRm: Object, image_HXmr5LIFb: Object, image_kScBxPDs5: Object, image_oS0BiVbZo: Object} window {type: none, frames: Object, format: billboard} link https://storage.googleapis.com/cape-client-microservice/account-3/klm/10001344.json @ :14
+[   72187ms] [LOG] @@response Response @ :18
+[   72188ms] [LOG] result {"frame2_destination":{"origin":"TLV","destination":"AMS","price":"$358","destinationName":"Amsterdam","originName":"Tel Aviv"},"frame3_destination":{"origin":"TLV","destination":"AUA","price":"$1,588","destinationName":"Aruba","originName":"Tel Aviv"},"frame4_destination":{"origin":"TLV","destination":"GRU","price":"$1,026","destinationName":"Sao Paulo","originName":"Tel Aviv"}} @ :22
+[   72188ms] [LOG] destImage1 @ :95
+[   72189ms] [LOG] null @ :96
+[   72189ms] [LOG] defaultImage1 @ :97
+[   72189ms] [LOG] JSHandle@node @ :98
+[   72254ms] [ERROR] Failed to load resource: the server responded with a status of 522 () @ https://perf.qinglanbaseanycast.com/500b-bench.jpg?t=1794767669615:1
+[   75443ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum-cust.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767673976:1
+[   81589ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum-mkt.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767680174:1
+[   81664ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767680311:1
+[   90585ms] [ERROR] Failed to load resource: net::ERR_CONNECTION_TIMED_OUT @ https://ads.stickyadstv.com/user-matching?id=11:1
+[   90707ms] [ERROR] Failed to load resource: net::ERR_CONNECTION_TIMED_OUT @ https://ads.stickyadstv.com/user-registering?dataProviderId=141&userId=CAESEKZ7W_yzCQUR35__o5q2zFU&google_cver=1&gdpr=0:1
+[  122238ms] [ERROR] Failed to load resource: the server responded with a status of 522 () @ https://perf.qinglanbaseanycast.com/500b-bench.jpg?t=1794767719809:1
+[  124293ms] [ERROR] Failed to load resource: the server responded with a status of 522 () @ https://perf.qinglanbaseunicast.com/500b-bench.jpg?t=1794767720960:1
+[  124426ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum-cust.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767723015:1
+[  130565ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum-mkt.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767729154:1
+[  130580ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767729286:1
+[  171113ms] [ERROR] Failed to load resource: the server responded with a status of 522 () @ https://perf.qinglanbaseanycast.com/500b-bench.jpg?t=1794767768008:1
+[  174014ms] [ERROR] Failed to load resource: the server responded with a status of 522 () @ https://perf.qinglanbaseunicast.com/500b-bench.jpg?t=1794767769835:1
+[  174147ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum-cust.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767772736:1
+[  180295ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum-mkt.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767778875:1
+[  180363ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767779016:1
+[  219526ms] [ERROR] Failed to load resource: the server responded with a status of 522 () @ https://perf.qinglanbaseanycast.com/500b-bench.jpg?t=1794767817165:1
+[  221882ms] [ERROR] Failed to load resource: the server responded with a status of 522 () @ https://perf.qinglanbaseunicast.com/500b-bench.jpg?t=1794767818247:1
+[  222021ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum-cust.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767820603:1
+[  228173ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum-mkt.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767826759:1
+[  228205ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767826895:1
+[  268931ms] [ERROR] Failed to load resource: the server responded with a status of 522 () @ https://perf.qinglanbaseanycast.com/500b-bench.jpg?t=1794767865755:1
+[  272128ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum-cust.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767870655:1
+[  278322ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum-mkt.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767876852:1
+[  278394ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767877042:1
+[  318731ms] [ERROR] Failed to load resource: the server responded with a status of 522 () @ https://perf.qinglanbaseanycast.com/500b-bench.jpg?t=1794767915741:1
+[  324873ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum-cust.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767923462:1
+[  326723ms] [ERROR] Failed to load resource: the server responded with a status of 522 () @ https://perf.qinglanbaseunicast.com/500b-bench.jpg?t=1794767923594:1
+[  326859ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum-mkt.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767925444:1
+[  326879ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767925580:1
+[  366431ms] [ERROR] Failed to load resource: the server responded with a status of 522 () @ https://perf.qinglanbaseanycast.com/500b-bench.jpg?t=1794767963529:1
+[  372572ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum-cust.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767971161:1
+[  374621ms] [ERROR] Failed to load resource: the server responded with a status of 522 () @ https://perf.qinglanbaseunicast.com/500b-bench.jpg?t=1794767971294:1
+[  374755ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum-mkt.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767973343:1
+[  374823ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794767973476:1
+[  414849ms] [ERROR] Failed to load resource: the server responded with a status of 522 () @ https://perf.qinglanbaseanycast.com/500b-bench.jpg?t=1794768011905:1
+[  420992ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum-cust.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794768019581:1
+[  423480ms] [ERROR] Failed to load resource: the server responded with a status of 522 () @ https://perf.qinglanbaseunicast.com/500b-bench.jpg?t=1794768019713:1
+[  423620ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum-mkt.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794768022202:1
+[  423650ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794768022341:1
+[  464289ms] [ERROR] Failed to load resource: the server responded with a status of 522 () @ https://perf.qinglanbaseanycast.com/500b-bench.jpg?t=1794768061439:1
+[  470428ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum-cust.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794768069016:1
+[  473571ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum-mkt.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794768072153:1
+[  473643ms] [ERROR] Failed to load resource: net::ERR_CERT_DATE_INVALID @ https://rum.perfops.cdb.cdn.orange.com/500b-bench.jpg?t=1794768072292:1
+[ 1148140ms] TypeError: Cannot read properties of null (reading 'document')
+    at Object.getPlacementPosition (https://ajs-assets.ftstatic.com/ftUtils.js:1:32809)
+    at Object.getPercentOfPlacementVisible (https://ajs-assets.ftstatic.com/ftUtils.js:1:30384)
+    at Object.impressionWatcher (https://ajs-assets.ftstatic.com/ftUtils.js:1:39317)
+    at Object.<anonymous> (https://ajs-assets.ftstatic.com/ftUtils.js:1:29896)
+    at Object.dispatchEvent (https://ajs-assets.ftstatic.com/ftUtils.js:1:25597)
+    at HTMLDocument.d (https://ajs-assets.ftstatic.com/ftUtils.js:1:57679)
+    at HTMLDocument.nrWrapper (https://10minutemail.com/js/newrelic-013479865439febe957c9cd32d6ec1c0.js:6:21170)
+[ 1148140ms] TypeError: Cannot read properties of null (reading 'document')
+    at Object.getPlacementPosition (https://ajs-assets.ftstatic.com/ftUtils.js:1:32809)
+    at Object.getPercentOfPlacementVisible (https://ajs-assets.ftstatic.com/ftUtils.js:1:30384)
+    at Object.impressionWatcher (https://ajs-assets.ftstatic.com/ftUtils.js:1:39317)
+    at Object.<anonymous> (https://ajs-assets.ftstatic.com/ftUtils.js:1:29896)
+    at Object.dispatchEvent (https://ajs-assets.ftstatic.com/ftUtils.js:1:25597)
+    at HTMLDocument.d (https://ajs-assets.ftstatic.com/ftUtils.js:1:57679)
+    at HTMLDocument.nrWrapper (https://10minutemail.com/js/newrelic-013479865439febe957c9cd32d6ec1c0.js:6:21170)
