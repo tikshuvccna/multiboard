@@ -3,6 +3,7 @@ const { app, BrowserWindow, globalShortcut, ipcMain, screen, desktopCapturer, Tr
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const crypto = require('crypto');
 const { spawn } = require('child_process');
 const helper = require('./helper');
 const I18N = require('./i18n');
@@ -36,6 +37,8 @@ const COMMANDS = {
   captureActive: ['Capture the active window', 'capture-active', ''],
   captureControl: ['Capture a window control (hover and press Enter)', 'capture-control', ''],
   captureScroll: ['Scrolling capture (pick the area that scrolls)', 'capture-scroll', ''],
+  capturePin: ['Capture & pin region on screen', 'capture-pin', ''],
+  captureHistory: ['Recent captures history', 'capture-history', ''],
   recordRegion: ['Record a region of the screen', 'record-region', ''],
   webcam: ['Webcam bubble (on / off)', 'webcam', ''],
   demoType: ['DemoType: type the next prepared text', 'demotype', 'Ctrl+8'],
@@ -106,7 +109,15 @@ function merge(base, extra) {
 }
 function loadSettings() {
   settings = defaults();
-  try { merge(settings, JSON.parse(fs.readFileSync(settingsFile(), 'utf8'))); } catch { /* first run */ }
+  try {
+    const raw = fs.readFileSync(settingsFile(), 'utf8').replace(/^\uFEFF/, '');
+    merge(settings, JSON.parse(raw));
+  } catch (err) {
+    // If settings.json exists but is corrupt, back it up instead of silently wiping it
+    if (err && err.code !== 'ENOENT') {
+      try { fs.copyFileSync(settingsFile(), settingsFile() + '.bak'); } catch { /* ignore */ }
+    }
+  }
   saveSettings();
 }
 function saveSettings() {
@@ -295,6 +306,8 @@ function createTray() {
     item('Repeat last capture', () => send('capture-repeat'), hk.captureRepeat),
     item('Capture the active window', () => send('capture-active'), hk.captureActive),
     item('Scrolling capture…', () => send('capture-scroll'), hk.captureScroll),
+    item('Capture & pin on screen', () => send('capture-pin'), hk.capturePin),
+    item('Recent captures…', () => send('capture-history'), hk.captureHistory),
     item('Colour picker', () => send('color-pick'), hk.colorPicker),
     item('Magnifier', () => send('magnifier'), hk.magnifier),
     { type: 'separator' },
@@ -340,9 +353,75 @@ function pollCursor() {
 
 // ---- boards on disk ---------------------------------------------------------
 const boardsDir = () => path.join(app.getPath('userData'), 'boards');
+const assetsDir = () => path.join(boardsDir(), 'assets');
 const boardFile = (id) => path.join(boardsDir(), id + '.json');
 const indexFile = () => path.join(boardsDir(), 'index.json');
 const validId = (id) => typeof id === 'string' && /^[a-z0-9]{1,40}$/.test(id);
+const ASSET_NAME_RE = /^[a-f0-9]{16,64}\.(png|jpg|jpeg|webp|gif)$/i;
+async function externalizeBoardJson(json) {
+  let d;
+  try { d = JSON.parse(json); } catch { return json; }
+  if (!d || !Array.isArray(d.pages)) return json;
+  let dirReady = false, changed = false;
+  for (const p of d.pages) {
+    if (!p || !Array.isArray(p.objects)) continue;
+    for (const o of p.objects) {
+      if (!o || o.t !== 'image' || typeof o.src !== 'string' || !o.src.startsWith('data:image/')) continue;
+      const m = o.src.match(/^data:image\/(png|jpeg|jpg|webp|gif);base64,(.+)$/i);
+      if (!m) continue;
+      const ext = m[1].toLowerCase() === 'jpeg' ? 'jpg' : m[1].toLowerCase();
+      const buf = Buffer.from(m[2], 'base64');
+      const name = `${crypto.createHash('sha256').update(buf).digest('hex').slice(0, 20)}.${ext}`;
+      if (!dirReady) { await fs.promises.mkdir(assetsDir(), { recursive: true }); dirReady = true; }
+      const file = path.join(assetsDir(), name);
+      try { await fs.promises.access(file); } catch { await fs.promises.writeFile(file, buf); }
+      o.src = 'asset://' + name;
+      changed = true;
+    }
+  }
+  return changed ? JSON.stringify(d) : json;
+}
+async function hydrateBoardJson(json) {
+  let d;
+  try { d = JSON.parse(json); } catch { return json; }
+  if (!d || !Array.isArray(d.pages)) return json;
+  let changed = false;
+  for (const p of d.pages) {
+    if (!p || !Array.isArray(p.objects)) continue;
+    for (const o of p.objects) {
+      if (!o || o.t !== 'image' || typeof o.src !== 'string' || !o.src.startsWith('asset://')) continue;
+      const name = o.src.slice(8);
+      if (!ASSET_NAME_RE.test(name)) continue;
+      try {
+        const buf = await fs.promises.readFile(path.join(assetsDir(), name));
+        const ext = name.split('.').pop().toLowerCase();
+        const mime = ext === 'jpg' ? 'jpeg' : ext;
+        o.src = `data:image/${mime};base64,${buf.toString('base64')}`;
+        changed = true;
+      } catch { /* missing asset */ }
+    }
+  }
+  return changed ? JSON.stringify(d) : json;
+}
+
+// ---- recent captures history on disk (up to 20) -----------------------------
+const histDir = () => path.join(app.getPath('userData'), 'captures');
+const histFile = (id) => path.join(histDir(), id + '.png');
+const histIndexFile = () => path.join(histDir(), 'index.json');
+const HIST_MAX = 20;
+let histLock = Promise.resolve();
+function withHistLock(fn) {
+  const next = histLock.then(fn, fn);
+  histLock = next.catch(() => {});
+  return next;
+}
+async function readHistIndex() {
+  try { return JSON.parse(await fs.promises.readFile(histIndexFile(), 'utf8')); } catch { return []; }
+}
+async function writeHistIndex(list) {
+  await fs.promises.mkdir(histDir(), { recursive: true });
+  await writeAtomic(histIndexFile(), JSON.stringify(list));
+}
 async function readIndex() {
   try { return JSON.parse(await fs.promises.readFile(indexFile(), 'utf8')); } catch { /* fall through */ }
   await fs.promises.mkdir(boardsDir(), { recursive: true });
@@ -357,10 +436,19 @@ async function readIndex() {
   await writeIndex(index);
   return index;
 }
+let indexLock = Promise.resolve();
+function withIndexLock(fn) {
+  const next = indexLock.then(fn, fn);
+  indexLock = next.catch(() => {});
+  return next;
+}
+async function writeAtomic(file, data) {
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  await fs.promises.writeFile(tmp, data, 'utf8');
+  await fs.promises.rename(tmp, file);
+}
 async function writeIndex(index) {
-  const tmp = indexFile() + '.tmp';
-  await fs.promises.writeFile(tmp, JSON.stringify(index), 'utf8');
-  await fs.promises.rename(tmp, indexFile());
+  await writeAtomic(indexFile(), JSON.stringify(index));
 }
 
 async function imagePage(html, fn) {
@@ -437,30 +525,58 @@ function registerIpc() {
   ipcMain.handle('boards-list', () => readIndex());
   ipcMain.handle('board-read', async (_e, id) => {
     if (!validId(id)) return null;
-    try { return await fs.promises.readFile(boardFile(id), 'utf8'); } catch { return null; }
+    try { return await hydrateBoardJson(await fs.promises.readFile(boardFile(id), 'utf8')); } catch { return null; }
   });
-  ipcMain.handle('board-write', async (_e, id, json, meta) => {
+  ipcMain.handle('board-write', (_e, id, json, meta) => withIndexLock(async () => {
     if (!validId(id)) return;
     await fs.promises.mkdir(boardsDir(), { recursive: true });
-    const tmp = boardFile(id) + '.tmp';
-    await fs.promises.writeFile(tmp, json, 'utf8');
-    await fs.promises.rename(tmp, boardFile(id));
+    await writeAtomic(boardFile(id), await externalizeBoardJson(json));
     const index = await readIndex();
     let e = index.find((b) => b.id === id);
     if (!e) { e = { id }; index.push(e); }
     Object.assign(e, { name: String((meta && meta.name) || e.name || 'Board'), thumb: (meta && meta.thumb) || e.thumb || '', updated: Date.now() });
     await writeIndex(index);
-  });
-  ipcMain.handle('board-meta', async (_e, id, meta) => {
+  }));
+  ipcMain.handle('board-meta', (_e, id, meta) => withIndexLock(async () => {
     const index = await readIndex();
     const e = index.find((b) => b.id === id);
     if (e && meta && meta.name) { e.name = String(meta.name).slice(0, 80); await writeIndex(index); }
-  });
-  ipcMain.handle('board-delete', async (_e, id) => {
+  }));
+  ipcMain.handle('board-delete', (_e, id) => withIndexLock(async () => {
     if (!validId(id)) return;
     await writeIndex((await readIndex()).filter((b) => b.id !== id));
     try { await fs.promises.unlink(boardFile(id)); } catch { /* already gone */ }
+  }));
+
+  // ---- recent captures history
+  ipcMain.handle('captures-list', () => readHistIndex());
+  ipcMain.handle('capture-save-hist', (_e, buf, meta) => withHistLock(async () => {
+    await fs.promises.mkdir(histDir(), { recursive: true });
+    const id = 'c' + Date.now().toString(36) + Math.floor(Math.random() * 1296).toString(36);
+    await fs.promises.writeFile(histFile(id), Buffer.from(buf));
+    const list = await readHistIndex();
+    list.unshift({ id, w: (meta && meta.w) | 0, h: (meta && meta.h) | 0, time: Date.now(), thumb: String((meta && meta.thumb) || '') });
+    while (list.length > HIST_MAX) {
+      const old = list.pop();
+      if (old && validId(old.id)) fs.promises.unlink(histFile(old.id)).catch(() => {});
+    }
+    await writeHistIndex(list);
+    return id;
+  }));
+  ipcMain.handle('capture-read-hist', async (_e, id) => {
+    if (!validId(id)) return null;
+    try { return await fs.promises.readFile(histFile(id)); } catch { return null; }
   });
+  ipcMain.handle('capture-delete-hist', (_e, id) => withHistLock(async () => {
+    if (!validId(id)) return;
+    await writeHistIndex((await readHistIndex()).filter((x) => x.id !== id));
+    fs.promises.unlink(histFile(id)).catch(() => {});
+  }));
+  ipcMain.handle('captures-clear', () => withHistLock(async () => {
+    const list = await readHistIndex();
+    await writeHistIndex([]);
+    for (const x of list) if (x && validId(x.id)) fs.promises.unlink(histFile(x.id)).catch(() => {});
+  }));
 
   ipcMain.handle('export-pdf', async (_e, pages) => {
     const r = await dialog.showSaveDialog(win, {
@@ -472,6 +588,15 @@ function registerIpc() {
       const pdf = await w.webContents.printToPDF({ landscape: true, pageSize: 'A4', printBackground: true, preferCSSPageSize: true });
       await fs.promises.writeFile(r.filePath, pdf);
     });
+    return r.filePath;
+  });
+  ipcMain.handle('export-svg', async (_e, svg) => {
+    const r = await dialog.showSaveDialog(win, {
+      defaultPath: path.join(app.getPath('documents'), `Board-${stamp()}.svg`),
+      filters: [{ name: 'SVG vector image', extensions: ['svg'] }],
+    });
+    if (r.canceled || !r.filePath) return null;
+    await fs.promises.writeFile(r.filePath, String(svg || ''), 'utf8');
     return r.filePath;
   });
   ipcMain.handle('print-images', (_e, pages) => imagePage(pagesHtml(pages), (w) => new Promise((res) => {
@@ -556,8 +681,13 @@ function registerIpc() {
     await fs.promises.writeFile(file, Buffer.from(buf));
     const prog = settings.file.external;
     if (prog) {
-      const args = String(settings.file.externalArgs || '').split(' ').filter(Boolean);
-      spawn(prog, [...args, file], { detached: true, stdio: 'ignore' }).unref();
+      const args = (String(settings.file.externalArgs || '').match(/"([^"]*)"|'([^']*)'|\S+/g) || [])
+        .map((s) => ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")) ? s.slice(1, -1) : s));
+      await new Promise((res, rej) => {
+        const child = spawn(prog, [...args, file], { detached: true, stdio: 'ignore' });
+        child.once('error', rej);
+        child.once('spawn', () => { child.unref(); res(); });
+      });
       return file;
     }
     const err = await shell.openPath(file);
@@ -625,17 +755,26 @@ function registerIpc() {
     const dir = path.join(app.getPath('videos'), 'MultiBoard');
     await fs.promises.mkdir(dir, { recursive: true });
     const file = path.join(dir, `Recording-${stamp()}.${ext === 'mp4' ? 'mp4' : 'webm'}`);
-    rec = { file, stream: fs.createWriteStream(file) };
+    const stream = fs.createWriteStream(file);
+    const state = { file, stream, err: null };
+    stream.on('error', (err) => { state.err = err; });
+    rec = state;
     return file;
   });
   ipcMain.handle('rec-chunk', (_e, buf) => {
-    if (rec) rec.stream.write(Buffer.from(buf));
+    if (!rec) return;
+    if (rec.err) throw rec.err;
+    rec.stream.write(Buffer.from(buf));
   });
   ipcMain.handle('rec-stop', async () => {
     if (!rec) return null;
     const r = rec;
     rec = null;
-    await new Promise((res) => r.stream.end(res));
+    if (r.err) { try { r.stream.destroy(); } catch {} throw r.err; }
+    await new Promise((res, rej) => {
+      r.stream.once('error', rej);
+      r.stream.end(res);
+    });
     return r.file;
   });
 
@@ -651,12 +790,30 @@ function registerIpc() {
     return r && r.title ? toWinRect(r, r.title) : null;
   });
   const WC_KEYS = { Return: 'enter', Space: 'enter', Escape: 'esc', Up: 'up' };
-  const wcOff = () => { for (const k of Object.keys(WC_KEYS)) { try { globalShortcut.unregister(k); } catch { /* not registered */ } } };
+  let wcRegistered = [];
+  const wcOff = () => {
+    for (const k of wcRegistered.splice(0)) { try { globalShortcut.unregister(k); } catch { /* not registered */ } }
+  };
+  let scrollEscOn = false;
+  const scrollEscOff = () => {
+    if (!scrollEscOn) return;
+    scrollEscOn = false;
+    try { globalShortcut.unregister('Escape'); } catch { /* not registered */ }
+  };
   ipcMain.handle('wc-start', async () => {
     await helper.call('ping');
-    for (const [k, v] of Object.entries(WC_KEYS)) { try { globalShortcut.register(k, () => send('wc-key', v)); } catch { /* key in use */ } }
+    wcOff();
+    for (const [k, v] of Object.entries(WC_KEYS)) {
+      try { if (globalShortcut.register(k, () => send('wc-key', v))) wcRegistered.push(k); } catch { /* key in use */ }
+    }
   });
   ipcMain.handle('wc-stop', () => { wcOff(); });
+  ipcMain.handle('scroll-esc', (_e, on) => {
+    if (on) {
+      scrollEscOff();
+      try { scrollEscOn = globalShortcut.register('Escape', () => send('scroll-cancel')); } catch { scrollEscOn = false; }
+    } else scrollEscOff();
+  });
   ipcMain.handle('wc-at', async () => {
     const c = screen.getCursorScreenPoint(), p = screen.dipToScreenPoint(c);
     const r = await helper.call('at', p.x + ' ' + p.y, 4000);
@@ -707,6 +864,7 @@ function registerIpc() {
   });
   ipcMain.handle('sleep-window', () => {
     if (!win || selfTestDir) return;
+    wcOff(); scrollEscOff();
     sleeping = true; windowReady = false;
     win.destroy();
   });

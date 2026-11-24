@@ -350,7 +350,8 @@
     let deg = Math.round((-r.a * 180) / Math.PI) % 180;
     if (deg < 0) deg += 180;
     lctx.font = '600 14px "Segoe UI", Arial';
-    lctx.fillText(`${deg}°  ·  ${unit}  ·  right-click for options`, 0, 0);
+    const hint = MB.lang === 'he' && window.MB_I18N ? window.MB_I18N.translate('right-click for options') : 'right-click for options';
+    lctx.fillText(`${deg}°  ·  ${unit}  ·  ${hint}`, 0, 0);
     lctx.restore();
     lctx.textAlign = 'left';
   }
@@ -586,8 +587,9 @@
   function replaceObjs(g, next) {
     const objs = cur().objects;
     for (let i = 0; i < next.length; i++) {
-      const idx = objs.indexOf(g.curr[i]);
-      if (idx >= 0) objs[idx] = next[i];
+      let idx = g.idxs ? g.idxs[i] : -1;
+      if (idx < 0 || objs[idx] !== g.curr[i]) idx = objs.indexOf(g.curr[i]);
+      if (idx >= 0) { objs[idx] = next[i]; if (g.idxs) g.idxs[i] = idx; }
     }
     g.curr = next; S.sel = new Set(next);
   }
@@ -616,7 +618,24 @@
       if (!o.fadeAt) continue;
       if (now >= o.fadeAt) dead = true; else if (o.fadeAt - now < 760) redraw = true;
     }
-    if (dead) { sc.objects = sc.objects.filter((o) => !(o.fadeAt && now >= o.fadeAt)); redraw = true; }
+    if (dead) {
+      const alive = (arr) => arr.filter((o) => !(o.fadeAt && now >= o.fadeAt));
+      sc.objects = alive(sc.objects);
+      const sameArr = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+      const prune = (stack) => {
+        const out = [];
+        for (const snap of stack) {
+          const clean = alive(snap);
+          if (out.length && sameArr(out[out.length - 1], clean)) continue;
+          out.push(clean);
+        }
+        while (out.length && sameArr(out[out.length - 1], sc.objects)) out.pop();
+        return out;
+      };
+      sc.undo = prune(sc.undo);
+      sc.redo = prune(sc.redo);
+      redraw = true;
+    }
     if (redraw && S.surface === 'screen') requestRender();
   }, 60);
   const fadeStamp = () => (S.fade && S.surface === 'screen' && !S.zoom ? Date.now() + S.fade * 1000 : 0);
@@ -738,7 +757,11 @@
     }
     if (existing) {
       d.textContent = existing.text;
-      if (existing.rot) d.style.transform = `rotate(${existing.rot}rad)`;
+      if (existing.rot) {
+        const c = MB.center(existing);
+        d.style.transformOrigin = `${(c[0] - existing.x) * v.k}px ${(c[1] - existing.y) * v.k}px`;
+        d.style.transform = `rotate(${existing.rot}rad)`;
+      }
     }
     document.body.appendChild(d);
     editing = { el: d, x, y, fs, color, note: noteCol, nw, existing };
@@ -868,7 +891,8 @@
         const hs = handleHit(sx, sy);
         if (hs) {
           const f = selFrame();
-          const base = { f0: f, frame: f, orig: [...S.sel], curr: [...S.sel], dirty: false };
+          const orig = [...S.sel], objs = cur().objects;
+          const base = { f0: f, frame: f, orig, curr: orig.slice(), idxs: orig.map((it) => objs.indexOf(it)), dirty: false };
           if (hs.rot) G = { type: 'rotate', a0: Math.atan2(y - f.cy, x - f.cx), ...base };
           else {
             const c = Math.cos(f.ang), s = Math.sin(f.ang);
@@ -883,7 +907,10 @@
         if (o && e.shiftKey && S.sel.has(o)) { S.sel.delete(o); break; }
         if (o && !S.sel.has(o)) { if (!e.shiftKey) S.sel.clear(); S.sel.add(o); }
         if (!o && inFrame(x, y)) o = true;
-        if (o) G = { type: 'move', x0: x, y0: y, orig: [...S.sel], curr: [...S.sel], dirty: false };
+        if (o) {
+          const orig = [...S.sel], objs = cur().objects;
+          G = { type: 'move', x0: x, y0: y, orig, curr: orig.slice(), idxs: orig.map((it) => objs.indexOf(it)), dirty: false };
+        }
         else { if (!e.shiftKey) S.sel.clear(); G = { type: 'marquee', x1: x, y1: y, x2: x, y2: y }; }
         break;
       }
@@ -1327,6 +1354,7 @@
   // What happens to a capture is set in Settings → Capture → "Send captures to"
   async function handleCapture(c) {
     const cap = S.cfg.capture, out = cap.output;
+    if (MB.f && MB.f.recordCaptureHistory) MB.f.recordCaptureHistory(c);
     if (cap.sound && MB.x) MB.x.click();
     if (cap.alwaysCopy || out === 'clipboard' || out === 'ask') await api.invoke('copy-image', await canvasBytes(c));
     const size = `${c.width} × ${c.height}`;
@@ -1344,6 +1372,7 @@
           toast(`Captured ${size} — copied to clipboard`, [
             { label: 'Save…', fn: () => saveCanvas(c) },
             { label: 'Edit', fn: () => annotateCanvas(c) },
+            { label: 'Pin', fn: () => MB.f.pinCanvas(c) },
             { label: 'Read text', fn: () => MB.x.ocr(c) },
           ], 9000);
       }
@@ -1430,6 +1459,14 @@
       const file = await withDialog(() => api.invoke('export-pdf', pages));
       if (file) toast(`PDF saved (${pages.length} page${pages.length > 1 ? 's' : ''})`, [{ label: 'Show in folder', fn: () => api.invoke('show-item', file) }], 7000);
     } catch (err) { toast('PDF export failed: ' + (err.message || err)); }
+  }
+  async function exportSvg() {
+    if (editing) commitText();
+    try {
+      const svg = MB.sceneToSvg(cur(), W, H);
+      const file = await withDialog(() => api.invoke('export-svg', svg));
+      if (file) toast('SVG saved', [{ label: 'Show in folder', fn: () => api.invoke('show-item', file) }], 7000);
+    } catch (err) { toast('SVG export failed: ' + (err.message || err)); }
   }
 
   // ---- region snip (rectangle / ellipse / freehand / fixed size) + colour picker
@@ -1580,6 +1617,7 @@
     const then = sn.then;
     closeSnip();
     if (then === 'save') saveCanvas(c); else if (then === 'ocr') MB.x.ocr(c);
+    else if (then === 'pin') MB.f.pinCanvas(c, { x: sel.x, y: sel.y, w: sel.w, h: sel.h });
     else if (then === 'scroll') MB.f.scrollCapture({ x: sel.x, y: sel.y, w: sel.w, h: sel.h });
     else if (then === 'record') toggleRecord({ x: sel.x, y: sel.y, w: sel.w, h: sel.h });
     else handleCapture(c);
@@ -1642,24 +1680,64 @@
   // ======================================================================
   // Break timer
   // ======================================================================
-  const timerEl = $('#timer'), timerTime = timerEl.querySelector('.timer-time');
+  const timerEl = $('#timer'), timerTime = timerEl.querySelector('.timer-time'), timerTitle = timerEl.querySelector('.timer-title');
+  try { const savedTitle = localStorage.getItem('timerTitle'); if (savedTitle) timerTitle.textContent = savedTitle; } catch { /* optional */ }
+  timerTitle.addEventListener('input', () => { try { localStorage.setItem('timerTitle', timerTitle.textContent.trim() || 'Break'); } catch { /* optional */ } });
+  timerTitle.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === 'Escape') { e.preventDefault(); timerTitle.blur(); } e.stopPropagation(); });
+  function timerChime() {
+    try {
+      const ac = new AudioContext();
+      [523.25, 659.25, 783.99].forEach((freq, i) => {
+        const o = ac.createOscillator(), g = ac.createGain(), t0 = ac.currentTime + i * 0.16;
+        o.type = 'sine'; o.frequency.value = freq;
+        g.gain.setValueAtTime(0.0001, t0);
+        g.gain.exponentialRampToValueAtTime(0.14, t0 + 0.03);
+        g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.65);
+        o.connect(g).connect(ac.destination); o.start(t0); o.stop(t0 + 0.7);
+      });
+      setTimeout(() => ac.close().catch(() => {}), 1500);
+    } catch { /* no audio device */ }
+  }
   function toggleTimer() {
     if (S.timer) { closeTimer(); return; }
     closeFlyouts();
-    S.timer = { end: Date.now() + 10 * 60000, iv: setInterval(tickTimer, 250) };
+    S.timer = { end: Date.now() + 10 * 60000, pausedLeft: null, chimed: false, iv: setInterval(tickTimer, 250) };
+    timerEl.classList.remove('paused');
     timerEl.hidden = false;
     applyInteractivity(); tickTimer();
   }
   function closeTimer() {
     if (!S.timer) return;
-    clearInterval(S.timer.iv); S.timer = null; timerEl.hidden = true;
+    clearInterval(S.timer.iv); S.timer = null; timerEl.hidden = true; timerEl.classList.remove('paused');
     applyInteractivity();
+  }
+  function toggleTimerPause() {
+    if (!S.timer) return;
+    if (S.timer.pausedLeft === null) {
+      S.timer.pausedLeft = S.timer.end - Date.now();
+      timerEl.classList.add('paused');
+    } else {
+      S.timer.end = Date.now() + S.timer.pausedLeft;
+      S.timer.pausedLeft = null;
+      timerEl.classList.remove('paused');
+    }
+    tickTimer();
+  }
+  function adjustTimer(deltaMs) {
+    if (!S.timer) return;
+    if (S.timer.pausedLeft !== null) S.timer.pausedLeft += deltaMs;
+    else S.timer.end += deltaMs;
+    const rem = S.timer.pausedLeft !== null ? S.timer.pausedLeft : S.timer.end - Date.now();
+    if (rem > 0) S.timer.chimed = false;
+    tickTimer();
   }
   function tickTimer() {
     if (!S.timer) return;
-    const left = Math.round((S.timer.end - Date.now()) / 1000), a = Math.abs(left);
+    const rem = S.timer.pausedLeft !== null ? S.timer.pausedLeft : S.timer.end - Date.now();
+    const left = Math.round(rem / 1000), a = Math.abs(left);
     timerTime.textContent = (left < 0 ? '−' : '') + Math.floor(a / 60) + ':' + String(a % 60).padStart(2, '0');
     timerTime.classList.toggle('over', left <= 0);
+    if (left <= 0 && !S.timer.chimed && S.timer.pausedLeft === null) { S.timer.chimed = true; timerChime(); }
   }
 
   // ======================================================================
@@ -1689,9 +1767,22 @@
         const cv = document.createElement('canvas');
         cv.width = Math.max(2, Math.round(sw / 2) * 2); cv.height = Math.max(2, Math.round(sh / 2) * 2);
         const cx = cv.getContext('2d');
-        const iv = setInterval(() => { cx.drawImage(vid, sx, sy, sw, sh, 0, 0, cv.width, cv.height); }, 33);
+        let alive = true, iv = 0, vfc = 0;
+        const pump = () => {
+          if (!alive) return;
+          cx.drawImage(vid, sx, sy, sw, sh, 0, 0, cv.width, cv.height);
+          if (vid.requestVideoFrameCallback) vfc = vid.requestVideoFrameCallback(pump);
+        };
+        if (vid.requestVideoFrameCallback) vfc = vid.requestVideoFrameCallback(pump);
+        else iv = setInterval(pump, 33);
         recStream = cv.captureStream(30);
-        pipe = () => { clearInterval(iv); vid.pause(); vid.srcObject = null; if (MB.f) MB.f.hideRecFrame(); };
+        pipe = () => {
+          alive = false;
+          if (iv) clearInterval(iv);
+          if (vfc && vid.cancelVideoFrameCallback) vid.cancelVideoFrameCallback(vfc);
+          vid.pause(); vid.srcObject = null;
+          if (MB.f) MB.f.hideRecFrame();
+        };
         if (MB.f) MB.f.showRecFrame(area);
       }
       let micOk = false;
@@ -1828,6 +1919,7 @@
     keys: '<rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/>',
     mirror: '<rect x="2" y="5" width="9" height="11" rx="1"/><rect x="13" y="5" width="9" height="11" rx="1" opacity=".55"/><path d="M5 20h3M16 20h3"/>',
     control: '<rect x="3" y="4" width="18" height="16" rx="1"/><rect x="7" y="9" width="10" height="6" rx="1"/>',
+    pin: '<path d="M12 17v5M8 4h8l-1 6 3 3H6l3-3z"/>',
   };
   const icon = (n) => `<svg viewBox="0 0 24 24">${ICONS[n] || ''}</svg>`;
   const B = {}; // toolbar buttons by id
@@ -2026,6 +2118,8 @@
       row(f, 'window', 'Capture the active window', hk('captureActive'), captureActive);
       row(f, 'control', 'Capture a window control…', hk('captureControl'), () => MB.f.captureControl());
       row(f, 'scroll', 'Scrolling capture…', hk('captureScroll'), () => startSnip('region', 'scroll', 'rect'));
+      row(f, 'pin', 'Capture & pin on screen', hk('capturePin'), () => startSnip('region', 'pin'));
+      row(f, 'boards', 'Recent captures…', hk('captureHistory'), () => MB.f.showCaptureHistory());
       row(f, 'repeat', 'Repeat last capture', '', captureRepeat);
       row(f, 'ocr', 'Read text from the screen (OCR)', '', () => startSnip('region', 'ocr', 'rect'));
       flySep(f);
@@ -2056,6 +2150,7 @@
       flySep(f);
       row(f, 'pdf', 'This page as PDF…', '', () => exportPdf(true));
       row(f, 'pdf', 'All pages as one PDF…', '', () => exportPdf(false));
+      row(f, 'pdf', 'This page as SVG…', '', exportSvg);
       row(f, 'save', 'All pages as pictures…', '', saveAllImages);
       row(f, 'trash', 'Delete all pages', '', deleteAllPages);
       flySep(f);
@@ -2143,6 +2238,7 @@
     mk('rot90', 'Rotate 90°', () => imageOp(one(), 'rot90'), 'img');
     mk('flipH', 'Flip left ↔ right', () => imageOp(one(), 'flipH'), 'img');
     mk('flipV', 'Flip top ↔ bottom', () => imageOp(one(), 'flipV'), 'img');
+    mk('pin', 'Pin to screen', () => MB.f.pinImageObj(one()), 'img');
     mk('fxi', 'Effects', () => { selFx.hidden = !selFx.hidden; }, 'img');
     mk('trash', 'Delete (Del)', deleteSelection);
     selFx = el('div', 'flyout selfx');
@@ -2412,9 +2508,12 @@
 
   function onKey(e) {
     if (S.timer) {
+      if (document.activeElement === timerTitle) return;
+      const step = (e.shiftKey ? 5 : 1) * 60000;
       if (e.key === 'Escape') closeTimer();
-      else if (e.key === 'ArrowUp') { S.timer.end += 60000; tickTimer(); }
-      else if (e.key === 'ArrowDown') { S.timer.end -= 60000; tickTimer(); }
+      else if (e.key === ' ') toggleTimerPause();
+      else if (e.key === 'ArrowUp' || e.key === '+' || e.key === '=') adjustTimer(step);
+      else if (e.key === 'ArrowDown' || e.key === '-') adjustTimer(-step);
       e.preventDefault();
       return;
     }
@@ -2538,12 +2637,15 @@
       case 'capture-active': captureActive(); break;
       case 'capture-control': MB.f.captureControl(); break;
       case 'capture-scroll': startSnip('region', 'scroll', 'rect'); break;
+      case 'capture-pin': startSnip('region', 'pin'); break;
+      case 'capture-history': MB.f.showCaptureHistory(); break;
       case 'record-region': startSnip('region', 'record', 'rect'); break;
       case 'webcam': MB.f.toggleWebcam(); break;
       case 'demotype': MB.f.demoType(); break;
       case 'mirror': MB.f.mirror(); break;
       case 'mirror-closed': MB.f.mirrorClosed(); break;
       case 'wc-key': MB.f.wcKey(arg); break;
+      case 'scroll-cancel': MB.f.cancelScroll(); break;
       case 'record-test': { const [x, y, w, h] = String(arg).split(',').map(Number); toggleRecord(arg ? { x, y, w, h } : undefined); break; }
       case 'mirror-test': MB.f.mirror(); setTimeout(() => { const b = document.querySelector('.dtbar .primary'); if (b) b.click(); }, 900); break;
       case 'type-test': api.invoke('type-text', String(arg), 8); break;
@@ -2608,7 +2710,7 @@
   // what the extras module (extras.js) may use
   MB.app = {
     S, api, el, icon, clamp, sleep, toast, openModal, closeModal, withDialog, setColor, setTool, cur, toWorld, replaceOne, addObjects,
-    refreshUI, requestRender, requestLive, savePrefs, restorePrefs, canvasBytes, bmpToCanvas, encodeCanvas, startSnip, applyToolbarLayout, saveCfg, queueRects,
+    refreshUI, requestRender, requestLive, savePrefs, restorePrefs, canvasBytes, bmpToCanvas, encodeCanvas, saveCanvas, startSnip, applyToolbarLayout, saveCfg, queueRects,
     annotateCanvas, setMode, grab, handleCapture, cropCanvas, closeFlyouts, applyInteractivity, hk, dims: () => ({ W, H, dpr }),
     setHK: (r) => { S.cfg = r.settings; HK = { hotkeys: r.settings.hotkeys, failed: r.failed, commands: HK.commands }; },
     getHK: () => HK,

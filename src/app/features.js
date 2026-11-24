@@ -104,7 +104,10 @@
     }
     return best;
   }
+  let scrollAbort = false;
+  F.cancelScroll = () => { scrollAbort = true; };
   F.scrollCapture = async (rect) => {
+    scrollAbort = false;
     hold(true);
     clearToasts();
     const d = A.dims();
@@ -115,6 +118,7 @@
     const parts = [];
     let total = 0, ok = true, note = '';
     try {
+      await api.invoke('scroll-esc', true).catch(() => {});
       await sleep(250);
       await api.invoke('helper-warm');
       let prev = await shot();
@@ -124,9 +128,10 @@
       total = h;
       const cx = rect.x + rect.w / 2, cy = rect.y + rect.h / 2;
       let notches = 3, pxPerNotch = 0, fails = 0;
-      for (let n = 0; n < 80 && total < 30000; n++) {
+      for (let n = 0; n < 80 && total < 30000 && !scrollAbort; n++) {
         await api.invoke('scroll-step', cx, cy, notches, 1);
         await sleep(480);
+        if (scrollAbort) break;
         const cur = await shot();
         const ch = rowHashes(cur);
         const s = findShift(ph, ch, h);
@@ -146,7 +151,9 @@
         notches = clamp(Math.floor((h * 0.6) / Math.max(1, pxPerNotch)), 1, 40);
         prev = cur; ph = ch;
       }
-    } catch (err) { ok = false; note = String(err.message || err); }
+    } catch (err) { ok = false; note = String(err.message || err); } finally {
+      api.invoke('scroll-esc', false).catch(() => {});
+    }
     hold(false);
     if (parts.length < 2 && !ok) { A.toast('Scrolling capture failed: ' + note, [], 6000); return; }
     const out = document.createElement('canvas');
@@ -282,6 +289,150 @@
   };
 
   // ======================================================================
+  // Pin to screen: floating always-on-top screenshots (drag, scroll to resize, right-click for menu)
+  // ======================================================================
+  const pins = [];
+  function removePin(p) {
+    const i = pins.indexOf(p);
+    if (i >= 0) pins.splice(i, 1);
+    p.box.remove();
+    A.queueRects();
+  }
+  F.pinCanvas = (canvas, rect) => {
+    const { W, H, dpr } = A.dims();
+    const natW = Math.max(20, Math.round(canvas.width / dpr)), natH = Math.max(20, Math.round(canvas.height / dpr));
+    const initScale = Math.min(1, (W * 0.75) / natW, (H * 0.75) / natH);
+    const w0 = Math.round(natW * initScale), h0 = Math.round(natH * initScale);
+    const box = el('div', 'ui hitui pinbox');
+    const im = document.createElement('img');
+    im.src = canvas.toDataURL('image/png');
+    im.draggable = false;
+    const closeBtn = el('button', 'pin-close', '✕');
+    closeBtn.title = 'Close pin';
+    box.append(im, closeBtn);
+    document.body.appendChild(box);
+    const p = {
+      box, canvas, natW, natH, scale: initScale, opacity: 1,
+      x: rect ? clamp(rect.x, 4, Math.max(4, W - w0 - 4)) : Math.round((W - w0) / 2),
+      y: rect ? clamp(rect.y, 4, Math.max(4, H - h0 - 4)) : Math.round((H - h0) / 2),
+    };
+    const layout = () => {
+      const dims = A.dims();
+      const cw = Math.round(p.natW * p.scale), ch = Math.round(p.natH * p.scale);
+      p.x = clamp(p.x, 4 - cw + 40, dims.W - 40);
+      p.y = clamp(p.y, 4 - ch + 40, dims.H - 40);
+      box.style.left = p.x + 'px'; box.style.top = p.y + 'px';
+      box.style.width = cw + 'px'; box.style.height = ch + 'px';
+      box.style.opacity = String(p.opacity);
+      A.queueRects();
+    };
+    closeBtn.onclick = (e) => { e.stopPropagation(); removePin(p); };
+    box.addEventListener('dblclick', (e) => { e.stopPropagation(); removePin(p); });
+    box.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || e.target === closeBtn) return;
+      e.stopPropagation();
+      box.setPointerCapture(e.pointerId);
+      const ox = e.clientX - p.x, oy = e.clientY - p.y;
+      const mv = (ev) => { p.x = ev.clientX - ox; p.y = ev.clientY - oy; layout(); };
+      const up = () => { box.removeEventListener('pointermove', mv); box.removeEventListener('pointerup', up); };
+      box.addEventListener('pointermove', mv); box.addEventListener('pointerup', up);
+    });
+    box.addEventListener('wheel', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      const f = e.deltaY < 0 ? 1.08 : 0.92;
+      p.scale = clamp(p.scale * f, 0.2, 4);
+      layout();
+    }, { passive: false });
+    box.addEventListener('contextmenu', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      const setOp = (v) => () => { p.opacity = v; layout(); };
+      const items = [
+        { label: 'Opacity 100%', fn: setOp(1), check: p.opacity === 1 },
+        { label: 'Opacity 80%', fn: setOp(0.8), check: p.opacity === 0.8 },
+        { label: 'Opacity 50%', fn: setOp(0.5), check: p.opacity === 0.5 },
+        '-',
+        { label: 'Copy image', fn: async () => { await api.invoke('copy-image', await A.canvasBytes(p.canvas)); A.toast('Copied to clipboard'); } },
+        { label: 'Save image…', fn: () => A.saveCanvas(p.canvas) },
+        '-',
+        { label: 'Close pin', fn: () => removePin(p) },
+      ];
+      if (pins.length > 1) items.push({ label: 'Close all pins', fn: () => { while (pins.length) removePin(pins[0]); } });
+      MB.x.menuAt(e.clientX, e.clientY, items);
+    });
+    pins.push(p);
+    layout();
+    A.toast('Pinned on screen — drag to move, scroll to resize, right-click for options', [], 4000);
+  };
+  F.pinImageObj = (o) => {
+    const im = MB.getImg(o.src);
+    if (!im.complete || !im.naturalWidth) return;
+    const c = document.createElement('canvas');
+    c.width = im.naturalWidth; c.height = im.naturalHeight;
+    c.getContext('2d').drawImage(im, 0, 0);
+    F.pinCanvas(c);
+  };
+
+  // ======================================================================
+  // Recent captures history (last 20 screenshots saved on disk)
+  // ======================================================================
+  F.recordCaptureHistory = async (canvas) => {
+    try {
+      const k = Math.min(1, 320 / Math.max(1, canvas.width), 200 / Math.max(1, canvas.height));
+      const t = document.createElement('canvas');
+      t.width = Math.max(1, Math.round(canvas.width * k)); t.height = Math.max(1, Math.round(canvas.height * k));
+      t.getContext('2d').drawImage(canvas, 0, 0, t.width, t.height);
+      const bytes = await A.canvasBytes(canvas);
+      await api.invoke('capture-save-hist', bytes, { w: canvas.width, h: canvas.height, thumb: t.toDataURL('image/jpeg', 0.72) });
+    } catch { /* non-fatal */ }
+  };
+  async function loadHistCanvas(id) {
+    const buf = await api.invoke('capture-read-hist', id);
+    if (!buf) { A.toast('That capture is no longer available'); return null; }
+    return A.bmpToCanvas(await createImageBitmap(new Blob([buf], { type: 'image/png' })));
+  }
+  F.showCaptureHistory = async () => {
+    A.closeFlyouts();
+    const list = await api.invoke('captures-list');
+    const wrap = el('div');
+    if (!list.length) {
+      wrap.appendChild(el('p', 'dim', 'No recent captures yet.'));
+      A.openModal('Recent captures', wrap);
+      return;
+    }
+    const top = el('div', 'formrow right');
+    top.appendChild(btn('Clear all', async () => {
+      await api.invoke('captures-clear');
+      A.closeModal();
+      A.toast('Capture history cleared');
+    }, 'btn small'));
+    wrap.appendChild(top);
+    const grid = el('div', 'wingrid');
+    for (const item of list) {
+      const card = el('div', 'wincard');
+      const im = document.createElement('img');
+      if (item.thumb) im.src = item.thumb;
+      im.title = 'Click to edit';
+      im.onclick = async () => { const c = await loadHistCanvas(item.id); if (c) { A.closeModal(); A.annotateCanvas(c); } };
+      const meta = el('div', 'cardfoot');
+      meta.append(el('span', '', `${item.w} × ${item.h}`), el('span', '', new Date(item.time).toLocaleTimeString()));
+      const acts = el('div', 'hist-acts');
+      const act = (label, fn) => btn(label, async () => { const c = await loadHistCanvas(item.id); if (c) fn(c); }, 'btn small');
+      acts.append(
+        act('Copy', async (c) => { await api.invoke('copy-image', await A.canvasBytes(c)); A.toast('Copied to clipboard'); }),
+        act('Edit', (c) => { A.closeModal(); A.annotateCanvas(c); }),
+        act('Pin', (c) => { A.closeModal(); F.pinCanvas(c); }),
+        act('Save…', (c) => { A.closeModal(); A.saveCanvas(c); }),
+        act('OCR', (c) => { A.closeModal(); MB.x.ocr(c); }),
+        btn('✕', async () => { await api.invoke('capture-delete-hist', item.id); card.remove(); }, 'btn small'),
+      );
+      card.append(im, meta, acts);
+      grid.appendChild(card);
+    }
+    wrap.appendChild(grid);
+    A.openModal('Recent captures', wrap);
+  };
+
+  // ======================================================================
   // Free memory when idle: with nothing on screen, close the drawing window until it is needed
   // ======================================================================
   let quietSince = 0;
@@ -293,7 +444,7 @@
     if (tb && !tb.hidden) why.push('toolbar'); if (S.mode !== 'cursor') why.push('mode'); if (S.surface !== 'screen') why.push('board');
     if (S.zoom) why.push('zoom'); if (S.rec) why.push('recording'); if (S.timer) why.push('timer'); if (S.snip) why.push('capture');
     if (S.modal) why.push('dialog'); if (S.dialog) why.push('filedialog'); if (S.hold > 0) why.push('hold'); if (S.screen.objects.length) why.push('ink');
-    if (cam) why.push('webcam'); if (wc) why.push('control'); if (typing) why.push('typing'); if (st.liveZoom) why.push('livezoom'); if (st.magnifier) why.push('magnifier');
+    if (cam) why.push('webcam'); if (pins.length) why.push('pin'); if (wc) why.push('control'); if (typing) why.push('typing'); if (st.liveZoom) why.push('livezoom'); if (st.magnifier) why.push('magnifier');
     if (document.querySelector('.toast')) why.push('toast');
     return why;
   };

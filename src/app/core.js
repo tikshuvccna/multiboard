@@ -236,13 +236,21 @@
   }
 
   // ---- images ------------------------------------------------------------
+  const IMG_CACHE_MAX = 120;
   function getImg(src) {
     let im = imgCache.get(src);
-    if (!im) {
-      im = new Image();
-      im.onload = () => MB.onImageLoad && MB.onImageLoad();
-      im.src = src;
+    if (im) {
+      imgCache.delete(src);
       imgCache.set(src, im);
+      return im;
+    }
+    im = new Image();
+    im.onload = () => MB.onImageLoad && MB.onImageLoad();
+    im.src = src;
+    imgCache.set(src, im);
+    if (imgCache.size > IMG_CACHE_MAX) {
+      const oldest = imgCache.keys().next().value;
+      imgCache.delete(oldest);
     }
     return im;
   }
@@ -726,10 +734,37 @@
         if (uni) n.size = o.size * uni;
         break;
       }
-      case 'line': case 'arrow': case 'darrow': case 'elbow': case 'earrow': {
+      case 'line': case 'arrow': case 'darrow': {
         const a = map(o.x1, o.y1), b = map(o.x2, o.y2);
         n.x1 = a[0]; n.y1 = a[1]; n.x2 = b[0]; n.y2 = b[1];
         if (uni) n.size = o.size * uni;
+        break;
+      }
+      case 'elbow': case 'earrow': {
+        if (T.type === 'rot') {
+          const c0 = MB.center(o);
+          const [cx, cy] = map(c0[0], c0[1]);
+          const dx = cx - c0[0], dy = cy - c0[1];
+          n.x1 = o.x1 + dx; n.y1 = o.y1 + dy; n.x2 = o.x2 + dx; n.y2 = o.y2 + dy;
+          n.rot = (o.rot || 0) + T.d;
+        } else if (scaling) {
+          const c0 = MB.center(o);
+          const [cx, cy] = map(c0[0], c0[1]);
+          let fx = 1, fy = 1;
+          if (uni) fx = fy = uni;
+          else {
+            const d = Math.abs(Math.sin((o.rot || 0) - T.ang));
+            if (d < 1e-3) { fx = Math.abs(T.sx); fy = Math.abs(T.sy); }
+            else if (d > 0.999) { fx = Math.abs(T.sy); fy = Math.abs(T.sx); }
+            else fx = fy = Math.sqrt(Math.abs(T.sx * T.sy));
+          }
+          const dx = (o.x2 - o.x1) / 2, dy = (o.y2 - o.y1) / 2;
+          n.x1 = cx - dx * fx; n.x2 = cx + dx * fx;
+          n.y1 = cy - dy * fy; n.y2 = cy + dy * fy;
+          if (fx === fy) n.size = o.size * fx;
+        } else {
+          n.x1 = o.x1 + T.dx; n.y1 = o.y1 + T.dy; n.x2 = o.x2 + T.dx; n.y2 = o.y2 + T.dy;
+        }
         break;
       }
       default: {
@@ -787,11 +822,12 @@
       if (i < n - 1 && segDist(x, y, p[i * 3], p[i * 3 + 1], p[i * 3 + 3], p[i * 3 + 4]) <= rr) { dead[i] = dead[i + 1] = 1; any = true; }
     }
     if (!any) return null;
+    const { fillC: _dropFill, ...base } = o;
     const out = [];
     let run = [];
     for (let i = 0; i <= n; i++) {
       if (i < n && !dead[i]) run.push(p[i * 3], p[i * 3 + 1], p[i * 3 + 2]);
-      else { if (run.length >= 6) out.push({ ...o, pts: run }); run = []; }
+      else { if (run.length >= 6) out.push({ ...base, pts: run }); run = []; }
     }
     return out;
   };
@@ -831,5 +867,127 @@
     if (ee < 0.13) return { t: 'ellipse', x1: x0, y1: y0, x2: x1, y2: y1 };
     if (er < 0.09) return { t: 'rect', x1: x0, y1: y0, x2: x1, y2: y1 };
     return null;
+  };
+
+  // ---- SVG vector export -------------------------------------------------
+  const escXml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const f2 = (n) => Number(n).toFixed(2).replace(/\.00$/, '');
+  function svgStrokeD(pts) {
+    const n = pts.length / 3;
+    if (!n) return '';
+    let d = `M${f2(pts[0])} ${f2(pts[1])}`;
+    if (n === 1) return d + ` L${f2(pts[0] + 0.01)} ${f2(pts[1])}`;
+    if (n === 2) return d + ` L${f2(pts[3])} ${f2(pts[4])}`;
+    for (let i = 1; i < n - 1; i++) {
+      const x = pts[i * 3], y = pts[i * 3 + 1];
+      d += ` Q${f2(x)} ${f2(y)} ${f2((x + pts[i * 3 + 3]) / 2)} ${f2((y + pts[i * 3 + 4]) / 2)}`;
+    }
+    return d + ` L${f2(pts[(n - 1) * 3])} ${f2(pts[(n - 1) * 3 + 1])}`;
+  }
+  function svgBoxEl(o) {
+    const x = Math.min(o.x1, o.x2), y = Math.min(o.y1, o.y2), w = Math.abs(o.x2 - o.x1), h = Math.abs(o.y2 - o.y1);
+    const cx = x + w / 2, cy = y + h / 2;
+    const style = o.fill ? `fill="${escXml(o.color)}" stroke="none"` : `fill="none" stroke="${escXml(o.color)}" stroke-width="${f2(o.size)}" stroke-linejoin="round" stroke-linecap="round"`;
+    const polyPts = (n, rot, inner) => {
+      const m = inner ? n * 2 : n, pts = [];
+      for (let i = 0; i < m; i++) {
+        const a = rot + (i * TAU) / m, r = inner && i % 2 ? inner : 1;
+        pts.push(`${f2(cx + (Math.cos(a) * w * r) / 2)},${f2(cy + (Math.sin(a) * h * r) / 2)}`);
+      }
+      return pts.join(' ');
+    };
+    switch (o.t) {
+      case 'ellipse': return `<ellipse cx="${f2(cx)}" cy="${f2(cy)}" rx="${f2(w / 2)}" ry="${f2(h / 2)}" ${style}/>`;
+      case 'rrect': { const rx = Math.min(w, h) * 0.18; return `<rect x="${f2(x)}" y="${f2(y)}" width="${f2(w)}" height="${f2(h)}" rx="${f2(rx)}" ${style}/>`; }
+      case 'tri': return `<polygon points="${f2(cx)},${f2(y)} ${f2(x + w)},${f2(y + h)} ${f2(x)},${f2(y + h)}" ${style}/>`;
+      case 'diamond': return `<polygon points="${polyPts(4, -Math.PI / 2)}" ${style}/>`;
+      case 'pent': return `<polygon points="${polyPts(5, -Math.PI / 2)}" ${style}/>`;
+      case 'hex': return `<polygon points="${polyPts(6, 0)}" ${style}/>`;
+      case 'oct': return `<polygon points="${polyPts(8, Math.PI / 8)}" ${style}/>`;
+      case 'star': return `<polygon points="${polyPts(5, -Math.PI / 2, 0.45)}" ${style}/>`;
+      case 'star6': return `<polygon points="${polyPts(6, -Math.PI / 2, 0.58)}" ${style}/>`;
+      case 'burst': return `<polygon points="${polyPts(12, -Math.PI / 2, 0.74)}" ${style}/>`;
+      case 'bubble': {
+        const bh = h * 0.78, r = Math.min(w, bh) * 0.2;
+        const d = `M${f2(x + r)} ${f2(y)} H${f2(x + w - r)} Q${f2(x + w)} ${f2(y)} ${f2(x + w)} ${f2(y + r)} V${f2(y + bh - r)} Q${f2(x + w)} ${f2(y + bh)} ${f2(x + w - r)} ${f2(y + bh)} H${f2(x + w * 0.42)} L${f2(x + w * 0.14)} ${f2(y + h)} L${f2(x + w * 0.22)} ${f2(y + bh)} H${f2(x + r)} Q${f2(x)} ${f2(y + bh)} ${f2(x)} ${f2(y + bh - r)} V${f2(y + r)} Q${f2(x)} ${f2(y)} ${f2(x + r)} ${f2(y)} Z`;
+        return `<path d="${d}" ${style}/>`;
+      }
+      default: return `<rect x="${f2(x)}" y="${f2(y)}" width="${f2(w)}" height="${f2(h)}" ${style}/>`;
+    }
+  }
+  MB.sceneToSvg = function (sc, W, H) {
+    let b = MB.unionBounds(sc.objects);
+    const onlyImage = sc.objects.length && sc.objects.every((o) => o.t === 'image');
+    if (!b) b = { x: -sc.view.x / sc.view.k, y: -sc.view.y / sc.view.k, w: W / sc.view.k, h: H / sc.view.k };
+    else if (!onlyImage) b = { x: b.x - 32, y: b.y - 32, w: b.w + 64, h: b.h + 64 };
+    const out = [`<svg xmlns="http://www.w3.org/2000/svg" viewBox="${f2(b.x)} ${f2(b.y)} ${f2(b.w)} ${f2(b.h)}" width="${Math.max(1, Math.round(b.w))}" height="${Math.max(1, Math.round(b.h))}">`];
+    if (sc.bg && sc.bg.color) {
+      const op = sc.bg.alpha === undefined ? 1 : sc.bg.alpha;
+      out.push(`<rect x="${f2(b.x)}" y="${f2(b.y)}" width="${f2(b.w)}" height="${f2(b.h)}" fill="${escXml(sc.bg.color)}"${op < 1 ? ` fill-opacity="${f2(op)}"` : ''}/>`);
+    }
+    const wrapRot = (o, inner) => {
+      if (!o.rot) return inner;
+      const c = MB.center(o);
+      return `<g transform="rotate(${f2((o.rot * 180) / Math.PI)} ${f2(c[0])} ${f2(c[1])})">${inner}</g>`;
+    };
+    const arrowHead = (tx, ty, dx, dy, head, col) => {
+      const half = head * 0.42, bx = tx - dx * head, by = ty - dy * head;
+      return `<polygon points="${f2(tx)},${f2(ty)} ${f2(bx - dy * half)},${f2(by + dx * half)} ${f2(bx + dy * half)},${f2(by - dx * half)}" fill="${escXml(col)}"/>`;
+    };
+    for (const o of sc.objects) {
+      if (o.fadeAt && Date.now() >= o.fadeAt) continue;
+      if (o.t === 'stroke') {
+        let s = '';
+        if (o.fillC) {
+          const lp = [];
+          for (let i = 0; i < o.pts.length; i += 3) lp.push(`${f2(o.pts[i])},${f2(o.pts[i + 1])}`);
+          s += `<polygon points="${lp.join(' ')}" fill="${escXml(o.fillC)}"/>`;
+        }
+        const op = o.hl ? ' stroke-opacity="0.4"' : '';
+        s += `<path d="${svgStrokeD(o.pts)}" fill="none" stroke="${escXml(o.color)}" stroke-width="${f2(o.size)}" stroke-linecap="round" stroke-linejoin="round"${op}/>`;
+        out.push(s);
+      } else if (o.t === 'line') {
+        out.push(wrapRot(o, `<line x1="${f2(o.x1)}" y1="${f2(o.y1)}" x2="${f2(o.x2)}" y2="${f2(o.y2)}" stroke="${escXml(o.color)}" stroke-width="${f2(o.size)}" stroke-linecap="round"/>`));
+      } else if (o.t === 'arrow' || o.t === 'darrow') {
+        const len = Math.hypot(o.x2 - o.x1, o.y2 - o.y1);
+        if (len < 0.5) continue;
+        const ux = (o.x2 - o.x1) / len, uy = (o.y2 - o.y1) / len, two = o.t === 'darrow';
+        const head = Math.min(len / (two ? 2 : 1), Math.max(12, o.size * 4));
+        let s = `<line x1="${f2(o.x1 + (two ? ux * head * 0.8 : 0))}" y1="${f2(o.y1 + (two ? uy * head * 0.8 : 0))}" x2="${f2(o.x2 - ux * head * 0.8)}" y2="${f2(o.y2 - uy * head * 0.8)}" stroke="${escXml(o.color)}" stroke-width="${f2(o.size)}" stroke-linecap="round"/>`;
+        s += arrowHead(o.x2, o.y2, ux, uy, head, o.color);
+        if (two) s += arrowHead(o.x1, o.y1, -ux, -uy, head, o.color);
+        out.push(wrapRot(o, `<g>${s}</g>`));
+      } else if (o.t === 'elbow' || o.t === 'earrow') {
+        const P = MB.elbowPts(o), head = o.t === 'earrow' ? Math.max(12, o.size * 4) : 0;
+        const last = P[P.length - 1], prev = P[P.length - 2];
+        const ll = Math.hypot(last[0] - prev[0], last[1] - prev[1]) || 1;
+        const ux = (last[0] - prev[0]) / ll, uy = (last[1] - prev[1]) / ll;
+        const pts = P.map((p, i) => (i === P.length - 1 && head ? [p[0] - ux * Math.min(head * 0.8, ll), p[1] - uy * Math.min(head * 0.8, ll)] : p));
+        let s = `<polyline points="${pts.map((p) => `${f2(p[0])},${f2(p[1])}`).join(' ')}" fill="none" stroke="${escXml(o.color)}" stroke-width="${f2(o.size)}" stroke-linecap="round" stroke-linejoin="round"/>`;
+        if (head) s += arrowHead(last[0], last[1], ux, uy, Math.min(head, ll * 2), o.color);
+        out.push(wrapRot(o, `<g>${s}</g>`));
+      } else if (BOX.has(o.t)) {
+        out.push(wrapRot(o, svgBoxEl(o)));
+      } else if (o.t === 'text') {
+        const L = layoutText(o);
+        let s = '';
+        if (o.note) s += `<rect x="${f2(o.x)}" y="${f2(o.y)}" width="${f2(L.w)}" height="${f2(L.h)}" rx="4" fill="${escXml(o.note)}"/>`;
+        for (let i = 0; i < L.lines.length; i++) {
+          const rtl = isRtl(L.lines[i]);
+          const tx = o.x + L.pad + (rtl ? L.tw : 0), ty = o.y + L.pad + i * L.lh + o.fs * 0.92;
+          s += `<text x="${f2(tx)}" y="${f2(ty)}" fill="${escXml(o.color)}" font-family="Segoe UI, Arial, sans-serif" font-size="${f2(o.fs)}"${rtl ? ' direction="rtl" text-anchor="end"' : ''}>${escXml(L.lines[i])}</text>`;
+        }
+        out.push(wrapRot(o, `<g>${s}</g>`));
+      } else if (o.t === 'image') {
+        out.push(wrapRot(o, `<image href="${escXml(o.src)}" x="${f2(o.x)}" y="${f2(o.y)}" width="${f2(o.w)}" height="${f2(o.h)}" preserveAspectRatio="none"/>`));
+      } else if (o.t === 'stamp') {
+        out.push(`<g><circle cx="${f2(o.x)}" cy="${f2(o.y)}" r="${f2(o.r)}" fill="${escXml(o.color)}" stroke="#fff" stroke-width="${f2(Math.max(1.5, o.r * 0.12))}"/><text x="${f2(o.x)}" y="${f2(o.y + o.r * 0.38)}" fill="#fff" font-family="Segoe UI, Arial, sans-serif" font-weight="600" font-size="${f2(o.r * 1.15)}" text-anchor="middle">${escXml(o.n)}</text></g>`);
+      } else if (o.t === 'glyph' && GP[o.g]) {
+        const scg = o.s / 24;
+        out.push(wrapRot(o, `<g transform="translate(${f2(o.x)} ${f2(o.y)}) scale(${f2(scg)})"><path d="${GP[o.g]}" fill="${escXml(o.color)}"/></g>`));
+      }
+    }
+    out.push('</svg>');
+    return out.join('\n');
   };
 })();

@@ -25,7 +25,15 @@
     'Protractor: click the corner point, then the end of each arm': 'מד זווית: לחצו על נקודת הפינה ואז על קצה כל זרוע',
     'Page deleted': 'העמוד נמחק', 'Undo': 'ביטול', 'Saved': 'נשמר', 'Show in folder': 'הצגה בתיקייה',
     // ---- capture
-    'Save…': 'שמירה…', 'Edit': 'עריכה', 'Read text': 'קריאת טקסט', 'Capture output failed: ': 'פלט הצילום נכשל: ',
+    'Save…': 'שמירה…', 'Edit': 'עריכה', 'Pin': 'הצמדה', 'Read text': 'קריאת טקסט', 'Capture output failed: ': 'פלט הצילום נכשל: ',
+    'Capture & pin on screen': 'צילום והצמדה למסך', 'Capture & pin region on screen': 'צילום והצמדת אזור למסך', 'Pin to screen': 'הצמדה למסך',
+    'Opacity 100%': 'שקיפות 100%', 'Opacity 80%': 'שקיפות 80%', 'Opacity 50%': 'שקיפות 50%', 'Close pin': 'סגירת ההצמדה', 'Close all pins': 'סגירת כל ההצמדות',
+    'Pinned on screen — drag to move, scroll to resize, right-click for options': 'הוצמד למסך — גררו להזזה, גללו לשינוי גודל, קליק ימני לאפשרויות',
+    'This page as SVG…': 'העמוד הזה כ-SVG…', 'SVG saved': 'קובץ ה-SVG נשמר', 'SVG export failed: ': 'ייצוא ה-SVG נכשל: ',
+    'Click to edit title': 'לחצו לעריכת הכותרת', '↑ ↓ adjust (Shift = ±5m)  ·  Space pause  ·  Esc close': '↑ ↓ שינוי זמן (Shift = ±5 דק׳)  ·  רווח השהיה  ·  Esc סגירה',
+    'Recent captures…': 'צילומים אחרונים…', 'Recent captures': 'צילומים אחרונים', 'Recent captures history': 'היסטוריית צילומים אחרונים',
+    'No recent captures yet.': 'אין צילומים אחרונים עדיין.', 'Clear all': 'ניקוי הכול', 'Capture history cleared': 'היסטוריית הצילומים נוקתה',
+    'That capture is no longer available': 'הצילום הזה כבר אינו זמין', 'Click to edit': 'לחצו לעריכה',
     'Could not find the active window: ': 'לא נמצא החלון הפעיל: ', 'No window to capture was found': 'לא נמצא חלון לצילום',
     'Nothing to repeat yet — capture a region first': 'אין מה לחזור עליו עדיין — צלמו אזור קודם', 'Copied to clipboard': 'הועתק ללוח', 'Open folder': 'פתיחת התיקייה',
     'Could not open it: ': 'לא ניתן לפתוח: ', 'PDF export failed: ': 'ייצוא ה-PDF נכשל: ',
@@ -106,7 +114,8 @@
     'Capture only — nothing on screen': 'צילום בלבד — בלי כלום על המסך', 'Just the tray icon and your shortcuts. Uses the least memory: after a quiet minute the window closes until you need it.': 'רק הסמל במגש והקיצורים. חוסך הכי הרבה זיכרון: אחרי דקה של שקט החלון נסגר עד שצריך אותו.',
     'Remember my choice and do not ask again (you can change it in Settings)': 'זכרו את הבחירה שלי ואל תשאלו שוב (אפשר לשנות בהגדרות)', 'How do you want to use MultiBoard now?': 'איך תרצו להשתמש ב-MultiBoard עכשיו?',
     // ---- picture adjustments, watermark
-    'Brightness': 'בהירות', 'Contrast': 'ניגודיות', 'Saturation': 'רוויה', 'Green': 'ירוק', 'Blue': 'כחול', 'Cancel': 'ביטול', 'Apply': 'החלה', 'Brightness, contrast and colour': 'בהירות, ניגודיות וצבע',
+    'Brightness': 'בהירות', 'Contrast': 'ניגודיות', 'Saturation': 'רוויה', 'Hue': 'גוון', 'Green': 'ירוק', 'Blue': 'כחול', 'Cancel': 'ביטול', 'Apply': 'החלה', 'OK': 'אישור', 'Brightness, contrast and colour': 'בהירות, ניגודיות וצבע',
+    'plain': 'חלק', 'grid': 'רשת', 'dots': 'נקודות', 'lines': 'שורות', 'x / y axes': 'צירי x / y', 'right-click for options': 'קליק ימני לאפשרויות', 'instant': 'מיידי',
     'Watermark text': 'טקסט סימן המים', 'Bottom right': 'למטה מימין', 'Bottom left': 'למטה משמאל', 'Centre': 'מרכז', 'Repeated across the picture': 'חוזר על פני כל התמונה', 'Text': 'טקסט',
     'Position': 'מיקום', 'Add watermark': 'הוספת סימן מים', 'The watermark uses the current pen colour.': 'סימן המים משתמש בצבע העט הנוכחי.', 'Watermark': 'סימן מים', 'Red': 'אדום',
     // ---- settings
@@ -166,6 +175,8 @@
     [/^See-through board: (\d+)% of the live screen shows$/, (m) => `לוח שקוף: ${m[1]}% מהמסך החי נראה`],
     [/^(\d+) parts? — next to type: part (\d+)$/, (m) => `${m[1]} חלקים — הבא להקלדה: חלק ${m[2]}`],
     [/^Typed part (\d+) of (\d+)$/, (m) => `הוקלד חלק ${m[1]} מתוך ${m[2]}`],
+    [/^(\d+) seconds?$/, (m) => (m[1] === '1' ? 'שנייה אחת' : `${m[1]} שניות`)],
+    [/^(\d+) ms per key$/, (m) => `${m[1]} מ״ש למקש`],
     [/^(\d+) \/ (\d+)$/, null],
     [/^Brightness (.+)$/, null],
   ].filter((p) => p[1]);
