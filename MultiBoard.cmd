@@ -30,8 +30,20 @@ if errorlevel 1 (
 )
 
 if not exist "%~dp0node_modules\electron\dist\electron.exe" (
+  if exist "%~dp0node_modules\electron\install.js" (
+    echo.
+    echo [MultiBoard] Downloading Electron binary...
+    call node "%~dp0node_modules\electron\install.js"
+  )
+)
+
+if not exist "%~dp0node_modules\electron\dist\electron.exe" (
   echo.
-  echo [ERROR] Electron executable was not found after npm install.
+  echo [ERROR] Electron executable was still not found after install.
+  echo Possible causes:
+  echo   1. Network/firewall blocked GitHub Releases download.
+  echo   2. Antivirus / Windows Defender quarantined electron.exe.
+  echo   3. npm ignore-scripts is enabled.
   echo.
   pause
   exit /b 1
