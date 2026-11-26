@@ -356,8 +356,8 @@
   // with several monitors and no choice made yet, ask once which one to use
   X.maybeAskScreen = async () => {
     try {
-      const list = await api.invoke('displays');
-      if (list.length > 1 && (S.cfg.general.displayId === null || S.cfg.general.displayId === undefined)) X.showScreens();
+      const count = await api.invoke('display-count');
+      if (count > 1 && (S.cfg.general.displayId === null || S.cfg.general.displayId === undefined)) X.showScreens();
     } catch { /* single screen */ }
   };
 
@@ -533,6 +533,51 @@
     body.append(r1, r2, el('p', 'dim', 'The watermark uses the current pen colour.'), foot);
     A.openModal('Watermark', body);
     text.focus();
+  };
+  X.resizeImage = (o) => {
+    const im = MB.getImg(o.src);
+    if (!im.naturalWidth) return;
+    const w0 = im.naturalWidth, h0 = im.naturalHeight;
+    const body = el('div', 'adjust');
+    const wIn = document.createElement('input'), hIn = document.createElement('input'), pIn = document.createElement('input');
+    wIn.type = hIn.type = pIn.type = 'number';
+    wIn.min = hIn.min = '1'; wIn.max = hIn.max = '10000';
+    pIn.min = '5'; pIn.max = '500';
+    wIn.value = String(w0); hIn.value = String(h0); pIn.value = '100';
+    const lock = document.createElement('input');
+    lock.type = 'checkbox'; lock.checked = true;
+    wIn.oninput = () => {
+      const w = clamp(+wIn.value || 1, 1, 10000);
+      if (lock.checked) hIn.value = String(Math.max(1, Math.round((w * h0) / w0)));
+      pIn.value = String(Math.round((w / w0) * 100));
+    };
+    hIn.oninput = () => {
+      const h = clamp(+hIn.value || 1, 1, 10000);
+      if (lock.checked) wIn.value = String(Math.max(1, Math.round((h * w0) / h0)));
+      pIn.value = String(Math.round((h / h0) * 100));
+    };
+    pIn.oninput = () => {
+      const p = clamp(+pIn.value || 100, 5, 500) / 100;
+      wIn.value = String(Math.max(1, Math.round(w0 * p)));
+      hIn.value = String(Math.max(1, Math.round(h0 * p)));
+    };
+    const mkRow = (lab, inp, suf) => { const r = el('label', 'formrow'); r.append(el('span', 'lab', lab), inp, el('span', 'dim', suf || '')); return r; };
+    const lkRow = el('label', 'formrow'); lkRow.append(lock, el('span', '', 'Keep proportions'));
+    const foot = el('div', 'formrow right');
+    foot.append(btn('Cancel', A.closeModal), btn('Apply', () => {
+      const nw = clamp(Math.round(+wIn.value) || w0, 1, 10000), nh = clamp(Math.round(+hIn.value) || h0, 1, 10000);
+      const c = document.createElement('canvas'); c.width = nw; c.height = nh;
+      const x = c.getContext('2d'); x.imageSmoothingEnabled = true; x.imageSmoothingQuality = 'high';
+      x.drawImage(im, 0, 0, nw, nh);
+      const scaleW = nw / w0, scaleH = nh / h0;
+      const ow = o.w * scaleW, oh = o.h * scaleH;
+      const cx = o.x + o.w / 2, cy = o.y + o.h / 2;
+      A.closeModal();
+      A.replaceOne(o, { ...o, src: c.toDataURL('image/png'), w: ow, h: oh, x: cx - ow / 2, y: cy - oh / 2 });
+    }, 'btn primary'));
+    body.append(mkRow('Width', wIn, 'px'), mkRow('Height', hIn, 'px'), mkRow('Scale', pIn, '%'), lkRow, foot);
+    A.openModal('Resize image', body);
+    wIn.focus(); wIn.select();
   };
 
   // ---- settings ------------------------------------------------------------------

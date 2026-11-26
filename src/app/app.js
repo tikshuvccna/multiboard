@@ -78,6 +78,7 @@
     snipShape: 'rect',
     lastSnip: null,
     modal: false,
+    editor: false,
     dialog: 0,
     hold: 0, // while above zero the overlay lets every click through (scrolling and window-control capture)
     space: false,
@@ -360,6 +361,20 @@
   // Boards on disk (several whiteboards, each with pages)
   // ======================================================================
   let saveTimer = 0;
+  let boardsLoaded = false;
+  async function ensureBoardLoaded() {
+    if (boardsLoaded) return;
+    boardsLoaded = true;
+    try {
+      const list = (await api.invoke('boards-list')).sort((a, b) => b.updated - a.updated);
+      if (list.length) {
+        const json = await api.invoke('board-read', list[0].id);
+        if (json) { loadBoard(json); S.boardId = list[0].id; S.boardName = list[0].name || 'Board'; }
+      }
+      if (!S.boardId) { S.boardId = newBoardId(); S.boardName = 'Board 1'; }
+    } catch { if (!S.boardId) S.boardId = newBoardId(); }
+    refreshUI(); render();
+  }
   function serializeBoard() {
     return JSON.stringify({ v: 1, page: S.page, pages: S.pages.map((p) => ({ objects: p.objects, view: p.view, bg: p.bg })) });
   }
@@ -407,6 +422,7 @@
     setSurface('board');
   }
   async function showGallery() {
+    await ensureBoardLoaded();
     await flushSave();
     const list = (await api.invoke('boards-list')).sort((a, b) => b.updated - a.updated);
     const grid = el('div', 'wingrid');
@@ -610,35 +626,46 @@
     }
   }
 
-  // fading ink: strokes drawn on the screen dissolve after a few seconds
-  setInterval(() => {
-    const sc = S.screen, now = Date.now();
-    let redraw = false, dead = false;
-    for (const o of sc.objects) {
-      if (!o.fadeAt) continue;
-      if (now >= o.fadeAt) dead = true; else if (o.fadeAt - now < 760) redraw = true;
-    }
-    if (dead) {
-      const alive = (arr) => arr.filter((o) => !(o.fadeAt && now >= o.fadeAt));
-      sc.objects = alive(sc.objects);
-      const sameArr = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
-      const prune = (stack) => {
-        const out = [];
-        for (const snap of stack) {
-          const clean = alive(snap);
-          if (out.length && sameArr(out[out.length - 1], clean)) continue;
-          out.push(clean);
-        }
-        while (out.length && sameArr(out[out.length - 1], sc.objects)) out.pop();
-        return out;
-      };
-      sc.undo = prune(sc.undo);
-      sc.redo = prune(sc.redo);
-      redraw = true;
-    }
-    if (redraw && S.surface === 'screen') requestRender();
-  }, 60);
-  const fadeStamp = () => (S.fade && S.surface === 'screen' && !S.zoom ? Date.now() + S.fade * 1000 : 0);
+  // fading ink: strokes drawn on the screen dissolve after a few seconds (timer runs only while fading ink exists)
+  let fadeIv = null;
+  function startFadeLoop() {
+    if (fadeIv) return;
+    fadeIv = setInterval(() => {
+      const sc = S.screen, now = Date.now();
+      let redraw = false, dead = false, anyFade = false;
+      for (const o of sc.objects) {
+        if (!o.fadeAt) continue;
+        anyFade = true;
+        if (now >= o.fadeAt) dead = true; else if (o.fadeAt - now < 760) redraw = true;
+      }
+      if (dead) {
+        const alive = (arr) => arr.filter((o) => !(o.fadeAt && now >= o.fadeAt));
+        sc.objects = alive(sc.objects);
+        const sameArr = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+        const prune = (stack) => {
+          const out = [];
+          for (const snap of stack) {
+            const clean = alive(snap);
+            if (out.length && sameArr(out[out.length - 1], clean)) continue;
+            out.push(clean);
+          }
+          while (out.length && sameArr(out[out.length - 1], sc.objects)) out.pop();
+          return out;
+        };
+        sc.undo = prune(sc.undo);
+        sc.redo = prune(sc.redo);
+        anyFade = sc.objects.some((o) => !!o.fadeAt);
+        redraw = true;
+      }
+      if (!anyFade) { clearInterval(fadeIv); fadeIv = null; }
+      if (redraw && S.surface === 'screen') requestRender();
+    }, 60);
+  }
+  const fadeStamp = () => {
+    const t = S.fade && S.surface === 'screen' && !S.zoom ? Date.now() + S.fade * 1000 : 0;
+    if (t) startFadeLoop();
+    return t;
+  };
 
   // ======================================================================
   // Image editing (applies to an image object on the board or screen)
@@ -1172,7 +1199,7 @@
     if (j === lastRects) return;
     lastRects = j; api.invoke('ui-rects', rs);
   }
-  setInterval(reportRects, 600);
+  setInterval(reportRects, 2500);
 
   function setMode(mode) {
     if (editing) commitText();
@@ -1204,7 +1231,8 @@
     if (editing) commitText();
     if (S.zoom) exitZoom();
     S.surface = s; S.sel.clear(); G = null; S.measure = null;
-    if (s === 'board') { S.mode = 'draw'; S.inkHidden = false; }
+    if (s === 'board') { S.mode = 'draw'; S.inkHidden = false; if (!boardsLoaded) void ensureBoardLoaded(); }
+    else S.editor = false;
     refreshUI(); render();
   }
   function toggleBoard(color) {
@@ -1341,14 +1369,17 @@
   async function captureDelay() {
     for (let i = S.cfg.capture.delay || 0; i > 0; i--) { toast(`Capturing in ${i}…`, [], 900); await sleep(1000); }
   }
-  function annotateCanvas(c) {
+  async function annotateCanvas(c) {
+    await ensureBoardLoaded();
     const w = c.width / dpr, h = c.height / dpr;
     const p = newScene({ color: '#ffffff', pattern: 'none' });
     p.objects.push({ t: 'image', x: 0, y: 0, w, h, src: c.toDataURL('image/png') });
-    const k = Math.min(1, (W - 160) / w, (H - 160) / h);
-    p.view = { k, x: (W - w * k) / 2, y: (H - h * k) / 2 };
+    const topMargin = 84;
+    const k = Math.min(1, (W - 180) / w, (H - topMargin - 90) / h);
+    p.view = { k, x: (W - w * k) / 2, y: topMargin + (H - topMargin - 70 - h * k) / 2 };
+    S.editor = true;
     addPage(p);
-    if (S.tool === 'select' || S.tool === 'pan') S.tool = 'pen';
+    if (S.tool === 'select' || S.tool === 'pan') S.tool = 'arrow';
     refreshUI();
   }
   // What happens to a capture is set in Settings → Capture → "Send captures to"
@@ -1399,6 +1430,13 @@
     if (!r) { toast('No window to capture was found'); return; }
     await captureDelay();
     handleCapture(cropCanvas(bmpToCanvas(await grab(false, true)), r));
+  }
+  async function togglePinWindow() {
+    closeFlyouts();
+    try {
+      const r = await api.invoke('pin-window');
+      if (r && r.title) toast((r.pinned ? 'Pinned on top: ' : 'Unpinned: ') + r.title.slice(0, 60), [], 3500);
+    } catch (err) { toast('Could not pin window: ' + (err.message || err)); }
   }
   async function captureRepeat() {
     const r = S.lastSnip;
@@ -2120,6 +2158,7 @@
       row(f, 'scroll', 'Scrolling capture…', hk('captureScroll'), () => startSnip('region', 'scroll', 'rect'));
       row(f, 'pin', 'Capture & pin on screen', hk('capturePin'), () => startSnip('region', 'pin'));
       row(f, 'boards', 'Recent captures…', hk('captureHistory'), () => MB.f.showCaptureHistory());
+      row(f, 'window', 'Pin / unpin active window', hk('pinWindow'), togglePinWindow);
       row(f, 'repeat', 'Repeat last capture', '', captureRepeat);
       row(f, 'ocr', 'Read text from the screen (OCR)', '', () => startSnip('region', 'ocr', 'rect'));
       flySep(f);
@@ -2243,18 +2282,66 @@
     mk('trash', 'Delete (Del)', deleteSelection);
     selFx = el('div', 'flyout selfx');
     selFx.hidden = true;
-    const ops = [['adjust', 'Brightness, contrast, colour…']].concat(Object.entries(FILTERS).map(([k, v]) => [k, v[0]]), [['sharpen', 'Sharpen'], ['pixel', 'Pixelate'], ['frame', 'Add frame (pen colour)'], ['shadow', 'Add shadow'], ['watermark', 'Watermark…'], ['ocr', 'Read text (OCR)']]);
+    const ops = [['resize', 'Resize…'], ['adjust', 'Brightness, contrast, colour…']].concat(Object.entries(FILTERS).map(([k, v]) => [k, v[0]]), [['sharpen', 'Sharpen'], ['pixel', 'Pixelate'], ['frame', 'Add frame (pen colour)'], ['shadow', 'Add shadow'], ['watermark', 'Watermark…'], ['ocr', 'Read text (OCR)']]);
     for (const [k, label] of ops) {
       const b = el('button', 'row', label);
       b.onclick = (e) => {
         e.stopPropagation();
-        if (k === 'adjust') MB.x.adjust(one()); else if (k === 'watermark') MB.x.watermark(one()); else if (k === 'ocr') MB.x.ocrImage(one()); else imageOp(one(), k);
+        if (k === 'resize') MB.x.resizeImage(one()); else if (k === 'adjust') MB.x.adjust(one()); else if (k === 'watermark') MB.x.watermark(one()); else if (k === 'ocr') MB.x.ocrImage(one()); else imageOp(one(), k);
       };
       selFx.appendChild(b);
     }
     selbar.appendChild(selFx);
     selbar.addEventListener('pointerdown', (e) => e.stopPropagation());
     document.body.appendChild(selbar);
+  }
+
+  // ---- PicPick-style Hebrew Image Editor Ribbon (shown at top when editing a capture)
+  let editorbar = null;
+  const ED = {};
+  const editorImg = () => cur().objects.find((o) => o.t === 'image');
+  function buildEditorbar() {
+    editorbar = el('div', 'ui');
+    editorbar.id = 'editorbar'; editorbar.hidden = true;
+    const mk = (id, ic, label, fn, cls) => {
+      const b = el('button', 'eb' + (cls ? ' ' + cls : ''));
+      b.innerHTML = icon(ic) + '<span></span>';
+      b.children[1].textContent = label;
+      b.onclick = (e) => { e.stopPropagation(); fn(); };
+      editorbar.appendChild(b);
+      if (id) ED[id] = b;
+      return b;
+    };
+    const sep = () => editorbar.appendChild(el('div', 'pb-sep'));
+    const withImg = (fn) => () => { const o = editorImg(); if (o) fn(o); };
+    mk('', 'save', 'Save', saveImage);
+    mk('', 'copy', 'Copy', copyImage);
+    mk('', 'pin', 'Pin', () => { const c = sceneCanvas(cur()); MB.f.pinCanvas(c); });
+    mk('', 'ocr', 'OCR', () => MB.x.ocr(sceneCanvas(cur())));
+    mk('', 'print', 'Print', () => printImage(false));
+    sep();
+    mk('', 'crop', 'Crop', withImg((o) => startCrop(o)));
+    mk('', 'region', 'Resize', withImg((o) => MB.x.resizeImage(o)));
+    mk('', 'rot90', 'Rotate', withImg((o) => imageOp(o, 'rot90')));
+    mk('', 'flipH', 'Flip', withImg((o) => imageOp(o, 'flipH')));
+    mk('', 'fxi', 'Colours', withImg((o) => MB.x.adjust(o)));
+    mk('', 'rect', 'Frame', withImg((o) => imageOp(o, 'frame')));
+    mk('', 'blur', 'Shadow', withImg((o) => imageOp(o, 'shadow')));
+    mk('', 'text', 'Watermark', withImg((o) => MB.x.watermark(o)));
+    sep();
+    mk('arrow', 'arrow', 'Arrow', () => setTool('arrow'));
+    mk('rect', 'rect', 'Rect', () => setTool('rect'));
+    mk('pen', 'pen', 'Pen', () => setTool('pen'));
+    mk('hl', 'hl', 'Highlight', () => setTool('hl'));
+    mk('text', 'text', 'Text', () => setTool('text'));
+    mk('stamp', 'stamp', 'Steps', () => setTool('stamp'));
+    mk('blur', 'blur', 'Blur', () => setTool('blur'));
+    sep();
+    mk('', 'undo', 'Undo', undo);
+    mk('', 'redo', 'Redo', redo);
+    mk('', 'power', 'Done', () => { S.editor = false; setSurface('screen'); setMode('cursor'); }, 'primary');
+    editorbar.addEventListener('pointerdown', (e) => e.stopPropagation());
+    document.body.appendChild(editorbar);
   }
   function updateSelbar(v) {
     const show = S.tool === 'select' && S.sel.size > 0 && !G && !editing && drawing();
@@ -2355,6 +2442,12 @@
     refreshRec();
 
     pagebar.hidden = S.surface !== 'board';
+    if (editorbar) {
+      editorbar.hidden = !(S.surface === 'board' && S.editor);
+      for (const k of ['arrow', 'rect', 'pen', 'hl', 'text', 'stamp', 'blur']) {
+        if (ED[k]) ED[k].classList.toggle('active', dr && t === k);
+      }
+    }
     if (S.surface === 'board') {
       PB.label.textContent = `${S.page + 1} / ${S.pages.length}`;
       PB.boards.querySelector('.bname').textContent = S.boardName;
@@ -2549,6 +2642,7 @@
         else if (S.tool === 'crop') setTool('select');
         else if (S.sel.size) { S.sel.clear(); requestLive(); }
         else if (S.zoom) exitZoom();
+        else if (S.editor) { S.editor = false; setSurface('screen'); setMode('cursor'); }
         else if (S.surface === 'screen') setMode('cursor');
         break;
       case 'Tab': S.tab = true; break;
@@ -2639,6 +2733,7 @@
       case 'capture-scroll': startSnip('region', 'scroll', 'rect'); break;
       case 'capture-pin': startSnip('region', 'pin'); break;
       case 'capture-history': MB.f.showCaptureHistory(); break;
+      case 'pin-window': togglePinWindow(); break;
       case 'record-region': startSnip('region', 'record', 'rect'); break;
       case 'webcam': MB.f.toggleWebcam(); break;
       case 'demotype': MB.f.demoType(); break;
@@ -2681,6 +2776,7 @@
     buildToolbar();
     buildPagebar();
     buildSelbar();
+    buildEditorbar();
     buildSnipBar();
     resize();
     refreshUI();
@@ -2692,14 +2788,6 @@
     } catch { /* keep defaults */ }
     S.runMode = S.cfg.general.mode === 'lite' ? 'lite' : 'full';
     applyToolbarLayout();
-    try {
-      const list = (await api.invoke('boards-list')).sort((a, b) => b.updated - a.updated);
-      if (list.length) {
-        const json = await api.invoke('board-read', list[0].id);
-        if (json) { loadBoard(json); S.boardId = list[0].id; S.boardName = list[0].name || 'Board'; }
-      }
-      if (!S.boardId) { S.boardId = newBoardId(); S.boardName = 'Board 1'; }
-    } catch { S.boardId = newBoardId(); }
     refreshUI();
     if (HK.failed.length) toast('Shortcuts already used by another program: ' + HK.failed.join(', '), [], 8000);
     else toast(`MultiBoard is ready — ${hk('draw')} to draw, ${hk('zoom')} to zoom, F1 for all shortcuts`, [], 6000);
@@ -2809,6 +2897,29 @@
       await MB.f.mirror();
       await sleep(150);
       info.mirrorModal = !$('#modal').hidden;
+      // also exercise new features: editor ribbon, resize dialog, SVG export, pin to screen, capture history
+      closeModal();
+      const tc = document.createElement('canvas'); tc.width = 200; tc.height = 120;
+      const tcx = tc.getContext('2d'); tcx.fillStyle = '#0a84ff'; tcx.fillRect(0, 0, 200, 120);
+      await annotateCanvas(tc);
+      await sleep(150);
+      info.editorVisible = !!editorbar && !editorbar.hidden;
+      const eimg = editorImg();
+      if (eimg) {
+        MB.x.resizeImage(eimg);
+        await sleep(80);
+        info.resizeModal = !$('#modal').hidden;
+        closeModal();
+      }
+      const svg = MB.sceneToSvg(cur(), W, H);
+      info.svgValid = svg.startsWith('<svg ') && svg.includes('</svg>');
+      MB.f.pinCanvas(tc);
+      info.pinCount = document.querySelectorAll('.pinbox').length;
+      document.querySelectorAll('.pinbox .pin-close').forEach((b) => b.click());
+      await MB.f.showCaptureHistory();
+      info.histModal = !$('#modal').hidden;
+      closeModal();
+      S.editor = false; setSurface('screen'); setMode('cursor');
     } else if (stage === 'hbar') {
       closeModal();
       S.cfg.general.toolbar.dock = 'top'; applyToolbarLayout();

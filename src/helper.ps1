@@ -22,6 +22,8 @@ public static class W {
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int dx, int dy, int d, UIntPtr e);
   [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int k);
   [DllImport("user32.dll")] public static extern uint SendInput(uint n, INPUT[] i, int size);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int idx);
   [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int a, out RECT r, int size);
   [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int a, out int v, int size);
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
@@ -64,7 +66,7 @@ function Top-Window {
     if ($procId -ne $OwnPid -and [W]::IsWindowVisible($h) -and -not [W]::IsIconic($h) -and $cloaked -eq 0 -and $title -and $title -ne 'Program Manager') {
       $rc = New-Object W+RECT
       if ([W]::DwmGetWindowAttribute($h, 9, [ref]$rc, 16) -eq 0 -and ($rc.R - $rc.L) -gt 40) {
-        return @{ id = "window:$($h.ToInt64()):0"; title = $title; l = $rc.L; t = $rc.T; r = $rc.R; b = $rc.B }
+        return @{ hwnd = $h.ToInt64(); id = "window:$($h.ToInt64()):0"; title = $title; l = $rc.L; t = $rc.T; r = $rc.R; b = $rc.B }
       }
     }
     $h = [W]::GetWindow($h, 2)
@@ -81,6 +83,18 @@ while ($true) {
     switch ($cmd) {
       'ping' { Out-Json $id @{ ok = $true } }
       'fg' { Out-Json $id (Top-Window) }
+      'pin' {
+        $tw = Top-Window
+        if ($null -eq $tw) { Out-Json $id @{ error = "No active window found" } }
+        else {
+          $h = [IntPtr]::new([int64]$tw.hwnd)
+          $ex = [W]::GetWindowLong($h, -20)
+          $isTop = ($ex -band 0x00000008) -ne 0
+          $target = if ($isTop) { [IntPtr]::new(-2) } else { [IntPtr]::new(-1) }
+          [void][W]::SetWindowPos($h, $target, 0, 0, 0, 0, 0x0013)
+          Out-Json $id @{ title = $tw.title; pinned = (-not $isTop) }
+        }
+      }
       'at' {
         $xy = $arg.Split(' ')
         $el = [System.Windows.Automation.AutomationElement]::FromPoint((New-Object System.Windows.Point ([double]$xy[0]), ([double]$xy[1])))

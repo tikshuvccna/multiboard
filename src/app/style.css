@@ -185,6 +185,25 @@ body.ink-hidden canvas#main { visibility: hidden; }
 .flyout.selfx { left: 0; top: calc(100% + 6px); min-width: 190px; }
 .flyout.selfx .row { padding: 6px 10px; }
 
+/* PicPick-style top image editor ribbon */
+#editorbar {
+  position: fixed; left: 50%; top: 10px; transform: translateX(-50%); z-index: 52;
+  display: flex; align-items: center; gap: 2px; padding: 5px 8px; border-radius: 13px;
+  max-width: 96vw; overflow-x: auto;
+  background: rgba(27, 28, 33, .96); border: 1px solid rgba(255, 255, 255, .15); box-shadow: 0 8px 28px rgba(0, 0, 0, .48);
+}
+#editorbar[hidden] { display: none; }
+.eb {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+  min-width: 48px; padding: 4px 7px; border: 0; border-radius: 8px; background: transparent;
+  color: #e9e9ee; font: inherit; font-size: 11px; cursor: pointer; white-space: nowrap;
+}
+.eb svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.eb:hover { background: rgba(255, 255, 255, .12); }
+.eb.active { background: #0a84ff; color: #fff; }
+.eb.primary { background: #0a84ff; color: #fff; font-weight: 600; }
+.eb.primary:hover { background: #3a9bff; }
+
 /* page bar extras */
 .pb.boardsbtn { gap: 7px; padding: 0 9px; max-width: 190px; }
 .pb.boardsbtn .bname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -340,7 +359,7 @@ input.hk { width: 170px; text-align: center; font-family: Consolas, monospace !i
 .dtbar { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 
 /* Hebrew: menus, dialogs and messages read right to left; the toolbar and the drawing keep their place */
-html.rtl .flyout, html.rtl #toasts, html.rtl #modal, html.rtl #lzbar, html.rtl .snipbar, html.rtl .ctxmenu, html.rtl #timer { direction: rtl; }
+html.rtl .flyout, html.rtl #toasts, html.rtl #modal, html.rtl #lzbar, html.rtl .snipbar, html.rtl .ctxmenu, html.rtl #timer, html.rtl #editorbar { direction: rtl; }
 html.rtl kbd, html.rtl .hint, html.rtl .check, html.rtl .dtbox textarea, html.rtl input[type="text"].hk { direction: ltr; unicode-bidi: isolate; }
 html.rtl .flyout .row { text-align: right; }
 html.rtl .modal-head { flex-direction: row-reverse; }

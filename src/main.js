@@ -39,6 +39,7 @@ const COMMANDS = {
   captureScroll: ['Scrolling capture (pick the area that scrolls)', 'capture-scroll', ''],
   capturePin: ['Capture & pin region on screen', 'capture-pin', ''],
   captureHistory: ['Recent captures history', 'capture-history', ''],
+  pinWindow: ['Pin / unpin active window on top', 'pin-window', 'Ctrl+Shift+T'],
   recordRegion: ['Record a region of the screen', 'record-region', ''],
   webcam: ['Webcam bubble (on / off)', 'webcam', ''],
   demoType: ['DemoType: type the next prepared text', 'demotype', 'Ctrl+8'],
@@ -63,7 +64,7 @@ function defaults() {
   return {
     hotkeys,
     general: { mode: 'ask', lang: 'auto', sleepWhenIdle: false, sleepAfter: 60, liteToolbar: true, startWithWindows: false, displayId: null, toolbar: { orient: 'v', dock: 'float', mini: false } },
-    capture: { output: 'ask', cursor: false, alwaysCopy: true, darken: true, delay: 0, sound: false, loupe: true, loupeZoom: 8, loupeGrid: true },
+    capture: { output: 'editor', cursor: false, alwaysCopy: true, darken: true, delay: 0, sound: false, loupe: true, loupeZoom: 8, loupeGrid: true },
     file: {
       pattern: '%y-%m-%d %h %n %s', format: 'png', autoSave: false,
       folder: path.join(app.getPath('pictures'), 'MultiBoard'),
@@ -254,9 +255,13 @@ function createWindow() {
   win.once('ready-to-show', () => {
     win.setIgnoreMouseEvents(true, { forward: true });
     win.showInactive();
+    syncPoll();
   });
+  win.on('show', syncPoll);
+  win.on('hide', syncPoll);
   win.on('closed', () => {
     win = null; windowReady = false;
+    syncPoll();
     if (sleeping) { sleeping = false; return; }
     app.quit();
   });
@@ -308,6 +313,7 @@ function createTray() {
     item('Scrolling capture…', () => send('capture-scroll'), hk.captureScroll),
     item('Capture & pin on screen', () => send('capture-pin'), hk.capturePin),
     item('Recent captures…', () => send('capture-history'), hk.captureHistory),
+    item('Pin / unpin active window', () => send('pin-window'), hk.pinWindow),
     item('Colour picker', () => send('color-pick'), hk.colorPicker),
     item('Magnifier', () => send('magnifier'), hk.magnifier),
     { type: 'separator' },
@@ -334,12 +340,17 @@ function createTray() {
 let passMode = true;
 let uiRects = [];
 let overUi = false;
-function pollCursor() {
-  if (!passMode || !win || win.isDestroyed() || !win.isVisible()) return;
-  if (!uiRects.length) { // nothing to catch: no need to read the cursor 28 times a second
-    if (overUi) { overUi = false; win.setIgnoreMouseEvents(true, { forward: true }); }
-    return;
+let pollTimer = null;
+function syncPoll() {
+  const need = passMode && uiRects.length > 0 && !!win && !win.isDestroyed() && win.isVisible();
+  if (need && !pollTimer) pollTimer = setInterval(pollCursor, 40);
+  else if (!need && pollTimer) {
+    clearInterval(pollTimer); pollTimer = null;
+    if (overUi && passMode && win && !win.isDestroyed()) { overUi = false; win.setIgnoreMouseEvents(true, { forward: true }); }
   }
+}
+function pollCursor() {
+  if (!passMode || !win || win.isDestroyed() || !win.isVisible() || !uiRects.length) { syncPoll(); return; }
   const p = screen.getCursorScreenPoint();
   const b = win.getBounds();
   const x = p.x - b.x, y = p.y - b.y, m = 6;
@@ -469,9 +480,9 @@ const pagesHtml = (pages) => {
 };
 
 function registerIpc() {
-  setInterval(pollCursor, 35);
   ipcMain.handle('ui-rects', (_e, rects) => {
     uiRects = Array.isArray(rects) ? rects : [];
+    syncPoll();
   });
 
   // ---- settings
@@ -506,6 +517,7 @@ function registerIpc() {
   });
 
   // ---- displays
+  ipcMain.handle('display-count', () => screen.getAllDisplays().length);
   ipcMain.handle('displays', async () => {
     const all = screen.getAllDisplays();
     const cur = currentDisplay();
@@ -618,6 +630,7 @@ function registerIpc() {
       win.setFocusable(false);
       win.setAlwaysOnTop(true, 'screen-saver');
     }
+    syncPoll();
   });
 
   // keep the overlay out of screen captures (needed while it shows a live picture of the screen itself)
@@ -788,6 +801,11 @@ function registerIpc() {
   ipcMain.handle('win-active', async () => {
     const r = await helper.call('fg');
     return r && r.title ? toWinRect(r, r.title) : null;
+  });
+  ipcMain.handle('pin-window', async () => {
+    const r = await helper.call('pin');
+    if (r && r.error) throw new Error(r.error);
+    return r;
   });
   const WC_KEYS = { Return: 'enter', Space: 'enter', Escape: 'esc', Up: 'up' };
   let wcRegistered = [];
