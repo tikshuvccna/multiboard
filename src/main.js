@@ -64,7 +64,7 @@ function defaults() {
   return {
     hotkeys,
     general: { mode: 'ask', lang: 'auto', sleepWhenIdle: false, sleepAfter: 60, liteToolbar: true, startWithWindows: false, displayId: null, toolbar: { orient: 'v', dock: 'float', mini: false } },
-    capture: { output: 'editor', cursor: false, alwaysCopy: true, darken: true, delay: 0, sound: false, loupe: true, loupeZoom: 8, loupeGrid: true },
+    capture: { output: 'editor', cursor: false, alwaysCopy: true, darken: true, delay: 0, sound: false, loupe: true, loupeZoom: 8, loupeGrid: true, history: true, fullDisplay: false },
     file: {
       pattern: '%y-%m-%d %h %n %s', format: 'png', autoSave: false,
       folder: path.join(app.getPath('pictures'), 'MultiBoard'),
@@ -96,6 +96,16 @@ function fileName(ext) {
   let name = String(settings.file.pattern || '%y-%m-%d %h %n %s').replace(/%([ymdhnscuwt])/g, (_m, k) => map[k]);
   name = name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim() || 'capture';
   return name + '.' + ext;
+}
+
+// Reserve a free file name atomically ("wx" fails if it exists) and append -2, -3 ... when taken.
+async function writeUnique(dir, name, data) {
+  const ext = path.extname(name), base = name.slice(0, name.length - ext.length);
+  for (let i = 1; i < 10000; i++) {
+    const file = path.join(dir, i === 1 ? name : `${base}-${i}${ext}`);
+    try { await fs.promises.writeFile(file, data, { flag: 'wx' }); return file; } catch (err) { if (!err || err.code !== 'EEXIST') throw err; }
+  }
+  throw new Error('Could not find a free file name');
 }
 
 const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
@@ -434,7 +444,27 @@ async function writeHistIndex(list) {
   await writeAtomic(histIndexFile(), JSON.stringify(list));
 }
 async function readIndex() {
-  try { return JSON.parse(await fs.promises.readFile(indexFile(), 'utf8')); } catch { /* fall through */ }
+  let raw = null;
+  try { raw = await fs.promises.readFile(indexFile(), 'utf8'); } catch (err) { if (!err || err.code !== 'ENOENT') throw err; }
+  if (raw !== null) {
+    try {
+      const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+      if (Array.isArray(parsed)) return parsed;
+    } catch { /* corrupt: rebuild below */ }
+    // Damaged index: keep the original, then rebuild the list from the board files that still exist
+    try { await fs.promises.copyFile(indexFile(), path.join(boardsDir(), `index.corrupt-${Date.now()}.json`)); } catch { /* ignore */ }
+    const rebuilt = [];
+    try {
+      for (const f of await fs.promises.readdir(boardsDir())) {
+        const m = f.match(/^([a-z0-9]{1,40})\.json$/);
+        if (!m || m[1] === 'index') continue;
+        const st = await fs.promises.stat(path.join(boardsDir(), f));
+        rebuilt.push({ id: m[1], name: 'Recovered board ' + (rebuilt.length + 1), updated: st.mtimeMs, thumb: '' });
+      }
+    } catch { /* nothing to recover */ }
+    await writeIndex(rebuilt);
+    return rebuilt;
+  }
   await fs.promises.mkdir(boardsDir(), { recursive: true });
   const index = [];
   try {
@@ -556,8 +586,21 @@ function registerIpc() {
   }));
   ipcMain.handle('board-delete', (_e, id) => withIndexLock(async () => {
     if (!validId(id)) return;
+    const refs = (txt) => new Set((String(txt).match(/asset:\/\/[a-f0-9]{16,64}\.(?:png|jpg|jpeg|webp|gif)/gi) || []).map((x) => x.slice(8)));
+    let mine = new Set();
+    try { mine = refs(await fs.promises.readFile(boardFile(id), 'utf8')); } catch { /* already gone */ }
     await writeIndex((await readIndex()).filter((b) => b.id !== id));
     try { await fs.promises.unlink(boardFile(id)); } catch { /* already gone */ }
+    // drop pictures that no remaining board uses (assets are shared between boards)
+    if (mine.size) {
+      try {
+        const used = new Set();
+        for (const f of await fs.promises.readdir(boardsDir())) {
+          if (/^[a-z0-9]{1,40}\.json$/.test(f) && f !== 'index.json') for (const n of refs(await fs.promises.readFile(path.join(boardsDir(), f), 'utf8'))) used.add(n);
+        }
+        for (const n of mine) if (!used.has(n) && ASSET_NAME_RE.test(n)) await fs.promises.unlink(path.join(assetsDir(), n)).catch(() => {});
+      } catch { /* keep the assets if anything is unclear */ }
+    }
   }));
 
   // ---- recent captures history
@@ -642,7 +685,7 @@ function registerIpc() {
     return { x: p.x - b.x, y: p.y - b.y };
   });
 
-  ipcMain.handle('capture-screen', async () => (await grabWindowArea()).toPNG());
+  ipcMain.handle('capture-screen', async (_e, whole) => (whole ? await grabDisplay(currentDisplay()) : await grabWindowArea()).toPNG());
 
   ipcMain.handle('list-windows', async () => {
     const sources = await desktopCapturer.getSources({ types: ['window'], thumbnailSize: { width: 320, height: 200 } });
@@ -677,21 +720,18 @@ function registerIpc() {
   ipcMain.handle('save-auto', async (_e, buf, ext) => {
     ext = FILTERS[ext] ? ext : 'png';
     await fs.promises.mkdir(settings.file.folder, { recursive: true });
-    const file = path.join(settings.file.folder, fileName(ext));
-    await fs.promises.writeFile(file, Buffer.from(buf));
-    return file;
+    return writeUnique(settings.file.folder, fileName(ext), Buffer.from(buf));
   });
   ipcMain.handle('save-many', async (_e, bufs, ext) => {
     ext = FILTERS[ext] ? ext : 'png';
     const r = await dialog.showOpenDialog(win, { title: 'Choose a folder for the pictures', properties: ['openDirectory', 'createDirectory'] });
     if (r.canceled || !r.filePaths[0]) return null;
     const base = `Pages-${stamp()}`;
-    for (let i = 0; i < bufs.length; i++) await fs.promises.writeFile(path.join(r.filePaths[0], `${base}-${p2(i + 1)}.${ext}`), Buffer.from(bufs[i]));
+    for (let i = 0; i < bufs.length; i++) await writeUnique(r.filePaths[0], `${base}-${p2(i + 1)}.${ext}`, Buffer.from(bufs[i]));
     return r.filePaths[0];
   });
   ipcMain.handle('open-with', async (_e, buf, ext) => {
-    const file = path.join(app.getPath('temp'), fileName(FILTERS[ext] ? ext : 'png'));
-    await fs.promises.writeFile(file, Buffer.from(buf));
+    const file = await writeUnique(app.getPath('temp'), fileName(FILTERS[ext] ? ext : 'png'), Buffer.from(buf));
     const prog = settings.file.external;
     if (prog) {
       const args = (String(settings.file.externalArgs || '').match(/"([^"]*)"|'([^']*)'|\S+/g) || [])
@@ -767,8 +807,9 @@ function registerIpc() {
   ipcMain.handle('rec-start', async (_e, ext) => {
     const dir = path.join(app.getPath('videos'), 'MultiBoard');
     await fs.promises.mkdir(dir, { recursive: true });
-    const file = path.join(dir, `Recording-${stamp()}.${ext === 'mp4' ? 'mp4' : 'webm'}`);
-    const stream = fs.createWriteStream(file);
+    const rext = ext === 'mp4' ? 'mp4' : 'webm';
+    const file = await writeUnique(dir, `Recording-${stamp()}.${rext}`, Buffer.alloc(0));
+    const stream = fs.createWriteStream(file, { flags: 'r+' });
     const state = { file, stream, err: null };
     stream.on('error', (err) => { state.err = err; });
     rec = state;
@@ -915,6 +956,21 @@ if (!selfTestDir && !app.requestSingleInstanceLock()) {
     return true;
   };
   app.on('window-all-closed', () => { /* the tray keeps running while the window sleeps */ });
+  let quitReady = false;
+  app.on('before-quit', (e) => {
+    if (quitReady || selfTestDir || !win || win.isDestroyed() || !windowReady) return;
+    e.preventDefault();
+    // ask the window to commit open text and write the latest board before the process exits
+    const flush = win.webContents.executeJavaScript('window.MB && MB.flushNow ? MB.flushNow().then(() => true, () => false) : true');
+    const timeout = new Promise((r) => setTimeout(() => r('timeout'), 5000));
+    Promise.race([flush, timeout]).catch(() => false).then(async (ok) => {
+      if (ok === false || ok === 'timeout') {
+        const r = await dialog.showMessageBox(win, { type: 'warning', buttons: ['Quit anyway', 'Cancel'], defaultId: 1, cancelId: 1, message: 'The last changes could not be saved.', detail: 'Quit anyway and lose them, or cancel and try again.' });
+        if (r.response === 1) return;
+      }
+      quitReady = true; app.quit();
+    });
+  });
   app.on('will-quit', () => helper.stop());
   app.on('second-instance', (_e, argv) => { if (!cliCommand(argv)) send('draw'); });
   app.whenReady().then(() => {

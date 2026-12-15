@@ -286,6 +286,7 @@
     try { const last = localStorage.getItem('palFmt'); if (FORMATS[last]) fmt.value = last; } catch { /* optional */ }
     const out = document.createElement('input');
     out.readOnly = true; out.className = 'pal-out';
+    out.setAttribute('aria-label', 'Colour code'); fmt.setAttribute('aria-label', 'Colour format');
     fmt.onchange = () => { try { localStorage.setItem('palFmt', fmt.value); } catch { /* optional */ } set(col); };
     foot.append(
       btn('Pick from screen', () => { A.closeModal(); A.startSnip('color'); }),
@@ -430,9 +431,12 @@
     const remember = document.createElement('input');
     remember.type = 'checkbox';
     const pick = (mode) => {
-      if (mode === 'quiet') { mode = 'lite'; S.cfg.general.liteToolbar = false; S.cfg.general.sleepWhenIdle = true; if (!remember.checked) A.saveCfg(); }
+      // "quiet" is its own preset: it hides the toolbar and sleeps when idle for this session, without touching the saved options
+      const chosen = mode;
+      S.quiet = mode === 'quiet';
+      if (mode === 'quiet') mode = 'lite';
       S.runMode = mode;
-      if (remember.checked) { S.cfg.general.mode = mode; A.saveCfg(); }
+      if (remember.checked) { S.cfg.general.mode = chosen; A.saveCfg(); }
       A.closeModal(); A.applyToolbarLayout(); A.refreshUI();
       X.maybeAskScreen();
       if (mode === 'lite') A.toast('Capture mode — use the tray icon, the small toolbar or your shortcuts. Change this any time in Settings.', [], 6000);
@@ -630,6 +634,7 @@
       for (const [v, text] of opts) { const o = el('option', '', text); o.value = v; s.appendChild(o); }
       s.value = String(obj[key]);
       s.onchange = () => { obj[key] = typeof opts[0][0] === 'number' ? +s.value : s.value; };
+      s.setAttribute('aria-label', label);
       l.append(el('span', 'lab', label), s); p.appendChild(l);
       return s;
     };
@@ -638,12 +643,14 @@
       r.type = 'range'; r.min = min; r.max = max; r.value = obj[key];
       const show = () => { v.textContent = r.value + (suffix || ''); };
       r.oninput = () => { obj[key] = +r.value; show(); };
+      r.setAttribute('aria-label', label);
       show(); l.append(el('span', 'lab', label), r, v); p.appendChild(l);
     };
     const textRow = (p, label, obj, key, browse) => {
       const l = el('div', 'formrow'), t = document.createElement('input');
       t.type = 'text'; t.value = obj[key] || ''; t.className = 'wide'; t.spellcheck = false;
       t.oninput = () => { obj[key] = t.value; };
+      t.setAttribute('aria-label', label);
       l.append(el('span', 'lab', label), t);
       if (browse) l.appendChild(btn('…', async () => { const f = await api.invoke(browse); if (f) { t.value = f; obj[key] = f; } }));
       p.appendChild(l);
@@ -654,7 +661,7 @@
     let p = pane('general', 'General');
     let g = group(p, 'Starting');
     select(g, 'Interface language', cfg.general, 'lang', [['auto', 'Match Windows'], ['en', 'English'], ['he', 'Hebrew (עברית)']]);
-    select(g, 'When MultiBoard starts', cfg.general, 'mode', [['ask', 'Ask what I want to use'], ['full', 'Everything'], ['lite', 'Capture, record & zoom only']]);
+    select(g, 'When MultiBoard starts', cfg.general, 'mode', [['ask', 'Ask what I want to use'], ['full', 'Everything'], ['lite', 'Capture, record & zoom only'], ['quiet', 'Capture only — nothing on screen (tray icon)']]);
     check(g, 'In capture-only mode, show the small toolbar', cfg.general, 'liteToolbar');
     check(g, 'Start MultiBoard when Windows starts', cfg.general, 'startWithWindows');
     check(g, 'Free memory when idle (with no toolbar showing: after a quiet minute only the tray icon stays; the next shortcut brings it back in about a second)', cfg.general, 'sleepWhenIdle');
@@ -674,6 +681,8 @@
     check(g, 'Darken the area outside the selection', cfg.capture, 'darken');
     check(g, 'Play a sound when capturing', cfg.capture, 'sound');
     check(g, 'Include the mouse pointer in screenshots', cfg.capture, 'cursor');
+    check(g, 'Full screen captures the entire display, including the taskbar (otherwise only the area MultiBoard covers)', cfg.capture, 'fullDisplay');
+    check(g, 'Keep the last 20 captures in Recent captures (stored on this computer)', cfg.capture, 'history');
     g = group(p, 'Magnifier');
     check(g, 'Show the magnifier while selecting', cfg.capture, 'loupe');
     range(g, 'Zoom', cfg.capture, 'loupeZoom', 2, 16, ' ×');
@@ -712,7 +721,10 @@
         if (a) setKey(a);
       });
       inp.addEventListener('keyup', (e) => { if (e.code === 'PrintScreen') { const a = accelerator(e); if (a) setKey(a); } });
-      row.append(el('span', 'lab grow', cmd.label), inp, btn('✕', () => setKey(''), 'btn small'));
+      inp.setAttribute('aria-label', cmd.label);
+      const clr = btn('✕', () => setKey(''), 'btn small');
+      clr.setAttribute('aria-label', 'Clear shortcut: ' + cmd.label); clr.title = 'Clear shortcut';
+      row.append(el('span', 'lab grow', cmd.label), inp, clr);
       hkList.appendChild(row);
     }
     p.appendChild(hkList);
@@ -727,8 +739,8 @@
     function done(r) {
       const langBefore = S.cfg.general.lang;
       A.setHK(r);
-      if (r.settings.general.lang !== langBefore) { location.reload(); return; }
-      if (S.cfg.general.mode !== 'ask') S.runMode = S.cfg.general.mode;
+      if (r.settings.general.lang !== langBefore) { Promise.resolve(MB.flushNow && MB.flushNow()).catch(() => {}).then(() => location.reload()); return; }
+      if (S.cfg.general.mode !== 'ask') { S.quiet = S.cfg.general.mode === 'quiet'; S.runMode = S.quiet ? 'lite' : S.cfg.general.mode; }
       A.closeModal(); A.applyToolbarLayout(); A.refreshUI();
       if (r.failed.length) A.toast('These shortcuts are used by another program and are not active: ' + r.failed.join(', '), [], 8000);
       else A.toast('Settings saved', [], 1500);

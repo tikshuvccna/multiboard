@@ -1,13 +1,14 @@
 {
   "name": "multiboard",
   "productName": "MultiBoard",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Screen annotation, zoom, capture, recording and whiteboard in one tool",
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
-    "dist": "electron-builder --win nsis portable",
-    "pack": "electron-builder --win dir"
+    "stamp": "node build/stamp.js",
+    "dist": "node build/stamp.js && electron-builder --win nsis portable",
+    "pack": "node build/stamp.js && electron-builder --win dir"
   },
   "license": "UNLICENSED",
   "private": true,

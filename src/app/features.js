@@ -376,6 +376,7 @@
   // Recent captures history (last 20 screenshots saved on disk)
   // ======================================================================
   F.recordCaptureHistory = async (canvas) => {
+    if (A.S.cfg.capture.history === false) return;
     try {
       const k = Math.min(1, 320 / Math.max(1, canvas.width), 200 / Math.max(1, canvas.height));
       const t = document.createElement('canvas');
@@ -403,7 +404,7 @@
     top.appendChild(btn('Clear all', async () => {
       await api.invoke('captures-clear');
       A.closeModal();
-      A.toast('Capture history cleared');
+      A.toast('Capture history cleared. Pictures already added to a whiteboard are not affected.', [], 5000);
     }, 'btn small'));
     wrap.appendChild(top);
     const grid = el('div', 'wingrid');
@@ -450,7 +451,7 @@
   };
   setInterval(() => {
     const g = S.cfg.general;
-    if (!g.sleepWhenIdle) { quietSince = 0; return; }
+    if (!g.sleepWhenIdle && !S.quiet) { quietSince = 0; return; }
     if (F.busy().length) { quietSince = 0; return; }
     if (!quietSince) { quietSince = Date.now(); return; }
     if (Date.now() - quietSince >= Math.max(5, g.sleepAfter || 60) * 1000) { A.savePrefs(); api.invoke('sleep-window'); }

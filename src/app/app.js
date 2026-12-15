@@ -61,6 +61,7 @@
     ruler: { on: false, x: 0, y: 0, a: 0, unit: 'px' },
     glyph: { g: 'check', rot: 0 },
     runMode: 'full',
+    quiet: false,
     cfg: {
       general: { mode: 'full', liteToolbar: true, toolbar: { orient: 'v', dock: 'float', mini: false } },
       capture: { output: 'ask', cursor: false, alwaysCopy: true, darken: true, delay: 0, sound: false, loupe: true, loupeZoom: 8, loupeGrid: true },
@@ -79,6 +80,7 @@
     lastSnip: null,
     modal: false,
     editor: false,
+    editorPage: null,
     dialog: 0,
     hold: 0, // while above zero the overlay lets every click through (scrolling and window-control capture)
     space: false,
@@ -88,6 +90,8 @@
   MB.S = S;
 
   let G = null; // active pointer gesture
+  let penDownId = null; // pointer id of a pen that is touching the screen (it wins over fingers and palms)
+  let touchHinted = false;
   let editing = null; // active text editor
   const touches = new Map();
 
@@ -106,6 +110,7 @@
     for (const c of [main, live]) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
     if (!S.ruler.x) { S.ruler.x = W / 2; S.ruler.y = H / 2; }
     render(); drawLive(); queueRects();
+    if (typeof applyToolbarLayout === 'function' && B.mini) applyToolbarLayout();
   }
 
   let renderQueued = false;
@@ -375,14 +380,30 @@
     } catch { if (!S.boardId) S.boardId = newBoardId(); }
     refreshUI(); render();
   }
-  function serializeBoard() {
-    return JSON.stringify({ v: 1, page: S.page, pages: S.pages.map((p) => ({ objects: p.objects, view: p.view, bg: p.bg })) });
+  function serializeBoard(withScreen) {
+    const pages = S.pages.map((p) => ({ objects: p.objects, view: p.view, bg: p.bg }));
+    // "Save project" while the screen is active: keep the screen drawing as an extra last page
+    if (withScreen && S.screen && S.screen.objects.length) pages.push({ objects: S.screen.objects, view: S.screen.view, bg: { color: '#ffffff', pattern: 'none' } });
+    return JSON.stringify({ v: 1, page: S.page, pages });
+  }
+  // Validate and build a board without touching the current state; throws a readable error
+  function parseBoard(json) {
+    let d;
+    try { d = JSON.parse(String(json).replace(/^\uFEFF/, '')); } catch { throw new Error('This file is not a valid MultiBoard project'); }
+    if (!d || !Array.isArray(d.pages) || !d.pages.length) throw new Error('This file has no pages');
+    const fin = (n) => typeof n === 'number' && isFinite(n);
+    const pages = d.pages.map((p) => {
+      if (!p || typeof p !== 'object') throw new Error('This file has a damaged page');
+      const objs = p.objects === undefined ? [] : p.objects;
+      if (!Array.isArray(objs) || objs.some((o) => !o || typeof o !== 'object' || typeof o.t !== 'string')) throw new Error('This file has damaged drawing objects');
+      const v = p.view && fin(p.view.x) && fin(p.view.y) && fin(p.view.k) && p.view.k > 0 ? p.view : { x: 0, y: 0, k: 1 };
+      return { ...newScene(p.bg && typeof p.bg === 'object' ? p.bg : { color: '#ffffff', pattern: 'none' }), objects: objs, view: { x: v.x, y: v.y, k: v.k } };
+    });
+    return { pages, page: clamp(fin(d.page) ? d.page | 0 : 0, 0, pages.length - 1) };
   }
   function loadBoard(json) {
-    const d = JSON.parse(json);
-    if (!d || !Array.isArray(d.pages) || !d.pages.length) throw new Error('Not a MultiBoard file');
-    S.pages = d.pages.map((p) => ({ ...newScene(p.bg || { color: '#ffffff', pattern: 'none' }), objects: p.objects || [], view: p.view || { x: 0, y: 0, k: 1 } }));
-    S.page = clamp(d.page || 0, 0, S.pages.length - 1);
+    const b = parseBoard(json);
+    S.pages = b.pages; S.page = b.page;
   }
   function boardThumb() {
     const sc = S.pages[S.page];
@@ -393,33 +414,51 @@
     MB.renderScene(c.getContext('2d'), sc, { dpr: 1, view: { k, x: 160 - (b.x + b.w / 2) * k, y: 100 - (b.y + b.h / 2) * k } });
     return c.toDataURL('image/jpeg', 0.7);
   }
+  let saveFailedAt = 0;
   async function flushSave() {
     clearTimeout(saveTimer); saveTimer = 0;
+    if (editing) commitText();
     if (!S.boardId) return;
     await api.invoke('board-write', S.boardId, serializeBoard(), { name: S.boardName, thumb: boardThumb() });
+    saveFailedAt = 0;
+  }
+  // A failed background save stays "dirty": tell the user once, and keep retrying
+  function saveFailed(err) {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => flushSave().catch(saveFailed), 8000);
+    if (Date.now() - saveFailedAt > 30000) {
+      toast('Could not save this board: ' + ((err && err.message) || err) + ' — your changes are kept and it will retry', [{ label: 'Retry now', fn: () => flushSave().catch(saveFailed) }, { label: 'Save project…', fn: () => saveBoardFile() }], 9000);
+    }
+    saveFailedAt = Date.now();
   }
   function scheduleSave() {
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => flushSave().catch(() => {}), 1200);
+    saveTimer = setTimeout(() => flushSave().catch(saveFailed), 1200);
   }
+  // used by the main process before quitting and by anything that reloads the window
+  MB.flushNow = async () => { if (editing) commitText(); await flushSave(); };
   const newBoardId = () => 'b' + Date.now().toString(36) + Math.floor(Math.random() * 1296).toString(36);
   async function createBoard(json) {
+    const parsed = json ? parseBoard(json) : null; // throws before anything changes
     if (S.boardId) await flushSave();
     const list = await api.invoke('boards-list');
     S.boardId = newBoardId();
     S.boardName = 'Board ' + (list.length + 1);
-    if (json) loadBoard(json); else { S.pages = [newScene({ color: '#ffffff', pattern: 'none' })]; S.page = 0; }
+    if (parsed) { S.pages = parsed.pages; S.page = parsed.page; } else { S.pages = [newScene({ color: '#ffffff', pattern: 'none' })]; S.page = 0; }
+    S.sel.clear();
     await flushSave();
     setSurface('board');
   }
   async function openBoard(id) {
-    if (S.boardId) await flushSave();
+    if (S.boardId && S.boardId !== id) await flushSave();
     const json = await api.invoke('board-read', id);
-    if (!json) { toast('That board could not be opened'); return; }
+    if (!json) { toast('That board could not be opened'); return false; }
     const meta = (await api.invoke('boards-list')).find((b) => b.id === id);
-    loadBoard(json);
+    try { loadBoard(json); } catch (err) { toast('That board is damaged: ' + err.message); return false; }
     S.boardId = id; S.boardName = (meta && meta.name) || 'Board';
+    S.sel.clear();
     setSurface('board');
+    return true;
   }
   async function showGallery() {
     await ensureBoardLoaded();
@@ -447,13 +486,18 @@
       const del = el('button', 'carddel', 'Delete');
       del.onclick = async () => {
         if (del.dataset.sure !== '1') { del.dataset.sure = '1'; del.textContent = 'Really delete?'; return; }
-        await api.invoke('board-delete', b.id);
+        clearTimeout(saveTimer); saveTimer = 0;
+        const wasCurrent = b.id === S.boardId;
+        try { await api.invoke('board-delete', b.id); } catch (err) { toast('Could not delete: ' + (err.message || err)); return; }
         card.remove();
-        if (b.id === S.boardId) {
+        if (wasCurrent) {
+          // never leave an editable canvas without a valid board behind it
           S.boardId = '';
-          const rest = list.filter((x) => x.id !== b.id);
           closeModal();
-          if (rest.length) openBoard(rest[0].id); else createBoard();
+          const rest = (await api.invoke('boards-list')).sort((x, y) => y.updated - x.updated);
+          let ok = false;
+          for (const r of rest) { if (await openBoard(r.id)) { ok = true; break; } }
+          if (!ok) await createBoard();
         }
       };
       foot.appendChild(del);
@@ -847,11 +891,14 @@
     closeFlyouts();
     if (editing) { commitText(); if (S.tool === 'text' || S.tool === 'note') return; }
     try { live.setPointerCapture(e.pointerId); } catch { /* synthetic pointer */ }
-    if (e.pointerType === 'touch' && viewEnabled()) {
+    if (e.pointerType === 'touch' && penDownId !== null) return; // palm or finger while the pen is drawing
+    if (e.pointerType === 'touch' && viewEnabled() && !S.touchDraw) {
+      if (!touchHinted) { touchHinted = true; toast('One finger moves the view and two fingers zoom. Menu → "Draw with a finger" lets a finger draw.', [], 5000); }
       touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
       G = null;
       return;
     }
+    if (e.pointerType === 'pen') penDownId = e.pointerId;
     if (G) return;
     const sx = e.clientX, sy = e.clientY;
     const [x, y] = toWorld(sx, sy);
@@ -1049,6 +1096,7 @@
   }
 
   function onUp(e) {
+    if (e.pointerId === penDownId) penDownId = null;
     if (touches.has(e.pointerId)) { touches.delete(e.pointerId); return; }
     if (!G || G.id !== e.pointerId) return;
     const g = G;
@@ -1260,9 +1308,12 @@
   }
   function deletePage() {
     if (S.pages.length === 1) { pushUndo(); cur().objects = []; render(); return; }
-    const removed = S.pages.splice(S.page, 1)[0], at = S.page;
+    const removed = S.pages.splice(S.page, 1)[0], at = S.page, owner = S.pages, bid = S.boardId;
     gotoPage(Math.min(S.page, S.pages.length - 1));
-    toast('Page deleted', [{ label: 'Undo', fn: () => { S.pages.splice(at, 0, removed); gotoPage(at); } }], 6000);
+    toast('Page deleted', [{ label: 'Undo', fn: () => {
+      if (S.boardId !== bid || S.pages !== owner) { toast('Undo is no longer available — that board is not open any more'); return; }
+      S.pages.splice(Math.min(at, S.pages.length), 0, removed); gotoPage(at);
+    } }], 6000);
   }
   function fitView() {
     const sc = cur(), b = MB.unionBounds(sc.objects);
@@ -1323,13 +1374,13 @@
     c.fill(p); c.shadowColor = 'transparent'; c.stroke(p);
     c.restore();
   }
-  async function grab(clean, withPointer) {
+  async function grab(clean, withPointer, whole) {
     const cls = clean ? 'hide-all' : 'hide-ui';
     document.body.classList.add(cls);
     try {
-      const pos = withPointer && S.cfg.capture.cursor ? await api.invoke('cursor-pos') : null;
+      const pos = withPointer && !whole && S.cfg.capture.cursor ? await api.invoke('cursor-pos') : null;
       await frames(); await sleep(90);
-      const buf = await api.invoke('capture-screen');
+      const buf = await api.invoke('capture-screen', !!whole);
       const bmp = await createImageBitmap(new Blob([buf], { type: 'image/png' }));
       if (!pos) return bmp;
       const c = bmpToCanvas(bmp);
@@ -1362,9 +1413,11 @@
     return new Uint8Array(await blob.arrayBuffer());
   }
   async function saveCanvas(c) {
-    const bytes = await encodeCanvas(c);
-    const file = await withDialog(() => api.invoke('save-image', bytes, S.cfg.file.format));
-    if (file) toast('Saved', [{ label: 'Show in folder', fn: () => api.invoke('show-item', file) }]);
+    try {
+      const bytes = await encodeCanvas(c);
+      const file = await withDialog(() => api.invoke('save-image', bytes, S.cfg.file.format));
+      if (file) toast('Saved', [{ label: 'Show in folder', fn: () => api.invoke('show-item', file) }]);
+    } catch (err) { toast('Could not save the picture: ' + (err.message || err), [], 7000); }
   }
   async function captureDelay() {
     for (let i = S.cfg.capture.delay || 0; i > 0; i--) { toast(`Capturing in ${i}…`, [], 900); await sleep(1000); }
@@ -1377,10 +1430,25 @@
     const topMargin = 84;
     const k = Math.min(1, (W - 180) / w, (H - topMargin - 90) / h);
     p.view = { k, x: (W - w * k) / 2, y: topMargin + (H - topMargin - 70 - h * k) / 2 };
-    S.editor = true;
+    S.editor = true; S.editorPage = p;
     addPage(p);
     if (S.tool === 'select' || S.tool === 'pan') S.tool = 'arrow';
     refreshUI();
+  }
+  // The editor works on its own temporary page; it only stays on the whiteboard when asked ("Add to board")
+  function closeEditor(keep) {
+    if (editing) commitText();
+    const p = S.editorPage;
+    S.editor = false; S.editorPage = null;
+    if (p && !keep) {
+      const i = S.pages.indexOf(p);
+      if (i >= 0 && S.pages.length > 1) {
+        S.pages.splice(i, 1);
+        if (S.page > i || S.page >= S.pages.length) S.page = clamp(S.page - 1, 0, S.pages.length - 1);
+        scheduleSave();
+      }
+    }
+    setSurface('screen'); setMode('cursor');
   }
   // What happens to a capture is set in Settings → Capture → "Send captures to"
   async function handleCapture(c) {
@@ -1412,7 +1480,7 @@
   async function captureFull() {
     if (S.snip) return;
     await captureDelay();
-    handleCapture(bmpToCanvas(await grab(false, true)));
+    handleCapture(bmpToCanvas(await grab(false, true, !!S.cfg.capture.fullDisplay)));
   }
   // a piece of a screen-sized picture; r is in window units (like everything on the overlay)
   function cropCanvas(src, r) {
@@ -1441,7 +1509,22 @@
   async function captureRepeat() {
     const r = S.lastSnip;
     if (!r) { toast('Nothing to repeat yet — capture a region first'); return; }
-    handleCapture(cropCanvas(bmpToCanvas(await grab(false, true)), r));
+    const c = cropCanvas(bmpToCanvas(await grab(false, true)), r);
+    if (r.shape === 'ellipse' || (r.shape === 'free' && r.pts)) {
+      // keep the original outline: everything outside it stays transparent
+      const m = document.createElement('canvas'); m.width = c.width; m.height = c.height;
+      const x = m.getContext('2d'), fx = c.width / r.w, fy = c.height / r.h;
+      x.setTransform(fx, 0, 0, fy, -r.x * fx, -r.y * fy);
+      const p = new Path2D();
+      if (r.shape === 'ellipse') p.ellipse(r.x + r.w / 2, r.y + r.h / 2, r.w / 2, r.h / 2, 0, 0, 6.2832);
+      else { r.pts.forEach((q, i) => (i ? p.lineTo(q[0], q[1]) : p.moveTo(q[0], q[1]))); p.closePath(); }
+      x.clip(p);
+      x.setTransform(1, 0, 0, 1, 0, 0);
+      x.drawImage(c, 0, 0);
+      handleCapture(m);
+      return;
+    }
+    handleCapture(c);
   }
 
   // A board page as a picture: its content with a margin (or the visible area when empty)
@@ -1451,15 +1534,40 @@
     if (!b) b = { x: -sc.view.x / sc.view.k, y: -sc.view.y / sc.view.k, w: W / sc.view.k, h: H / sc.view.k };
     else if (!onlyImage) b = { x: b.x - 32, y: b.y - 32, w: b.w + 64, h: b.h + 64 };
     let scale = sc.objects.some((o) => o.t === 'image') ? dpr : 2;
+    if (onlyImage && sc.objects.length === 1 && sc.objects[0].w > 0) {
+      // an untouched picture keeps its own pixels, whatever size it has on the board
+      const im = MB.getImg(sc.objects[0].src);
+      if (im.complete && im.naturalWidth) scale = Math.max(1, im.naturalWidth / sc.objects[0].w);
+    }
     scale = Math.min(scale, 9000 / Math.max(b.w, b.h));
     const c = document.createElement('canvas');
     c.width = Math.max(1, Math.round(b.w * scale)); c.height = Math.max(1, Math.round(b.h * scale));
     MB.renderScene(c.getContext('2d'), sc, { dpr: scale, view: { x: -b.x, y: -b.y, k: 1 } });
     return c;
   }
+  // Pictures on pages that were never shown may not be decoded yet; wait for all of them before drawing.
+  async function awaitImages(scenes) {
+    const waits = []; let bad = 0;
+    for (const sc of scenes) for (const o of sc.objects) {
+      if (o.t !== 'image' || !o.src) continue;
+      const im = MB.getImg(o.src);
+      if (im.complete && im.naturalWidth) continue;
+      if (im.complete) { bad++; continue; }
+      waits.push(new Promise((res) => {
+        const done = (ok) => { if (!ok) bad++; res(); };
+        im.addEventListener('load', () => done(true), { once: true });
+        im.addEventListener('error', () => done(false), { once: true });
+        setTimeout(() => done(false), 15000);
+      }));
+    }
+    await Promise.all(waits);
+    if (bad) toast(`${bad} picture${bad > 1 ? 's' : ''} could not be loaded and ${bad > 1 ? 'are' : 'is'} missing from this export`, [], 7000);
+    return bad;
+  }
   // "Save / copy image": the screen with its ink, or the board content
   async function exportCanvas() {
     if (editing) commitText();
+    if (S.surface === 'board') await awaitImages([cur()]);
     return S.surface === 'screen' ? bmpToCanvas(await grab(false)) : sceneCanvas(cur());
   }
   async function saveImage() { saveCanvas(await exportCanvas()); }
@@ -1468,9 +1576,12 @@
     await api.invoke('copy-image', await canvasBytes(c));
     toast('Copied to clipboard');
   }
+  const boardOnly = () => { if (S.surface === 'board') return false; toast('This exports whiteboard pages. Open a whiteboard first (the screen drawing is not part of it).', [], 5000); return true; };
   async function saveAllImages() {
+    if (boardOnly()) return;
     if (editing) commitText();
     const bufs = [];
+    await awaitImages(S.pages);
     for (const p of S.pages) bufs.push(await encodeCanvas(sceneCanvas(p)));
     const dir = await withDialog(() => api.invoke('save-many', bufs, S.cfg.file.format));
     if (dir) toast(`${bufs.length} picture${bufs.length > 1 ? 's' : ''} saved`, [{ label: 'Open folder', fn: () => api.invoke('show-item', dir) }], 7000);
@@ -1480,19 +1591,27 @@
   }
   async function printImage(all) {
     if (editing) commitText();
+    if (all && S.surface === 'board') await awaitImages(S.pages);
     const pages = all && S.surface === 'board' ? S.pages.map((p) => sceneCanvas(p).toDataURL('image/png')) : [(await exportCanvas()).toDataURL('image/png')];
     await withDialog(() => api.invoke('print-images', pages));
   }
   function deleteAllPages() {
-    const old = S.pages, oldPage = S.page, bg = S.pages[S.page].bg;
-    S.pages = [newScene({ color: bg.color, pattern: 'none' })];
+    const old = S.pages, oldPage = S.page, bg = S.pages[S.page].bg, bid = S.boardId;
+    const fresh = [newScene({ color: bg.color, pattern: 'none' })];
+    S.pages = fresh;
     S.surface = 'board'; S.mode = 'draw';
     gotoPage(0);
-    toast(`All ${old.length} pages deleted`, [{ label: 'Undo', fn: () => { S.pages = old; gotoPage(oldPage); } }], 9000);
+    toast(`All ${old.length} pages deleted`, [{ label: 'Undo', fn: () => {
+      if (S.boardId !== bid || S.pages !== fresh) { toast('Undo is no longer available — that board is not open any more'); return; }
+      S.pages = old; gotoPage(oldPage);
+    } }], 9000);
   }
   async function exportPdf(onlyThisPage) {
+    if (boardOnly()) return;
     if (editing) commitText();
-    const pages = (onlyThisPage ? [S.pages[S.page]] : S.pages).map((p) => sceneCanvas(p).toDataURL('image/jpeg', 0.92));
+    const want = onlyThisPage ? [S.pages[S.page]] : S.pages;
+    await awaitImages(want);
+    const pages = want.map((p) => sceneCanvas(p).toDataURL('image/jpeg', 0.92));
     try {
       const file = await withDialog(() => api.invoke('export-pdf', pages));
       if (file) toast(`PDF saved (${pages.length} page${pages.length > 1 ? 's' : ''})`, [{ label: 'Show in folder', fn: () => api.invoke('show-item', file) }], 7000);
@@ -1651,7 +1770,7 @@
       x.setTransform(1, 0, 0, 1, 0, 0);
     }
     x.drawImage(sn.src, Math.round(sel.x * fx), Math.round(sel.y * fy), c.width, c.height, 0, 0, c.width, c.height);
-    S.lastSnip = { x: sel.x, y: sel.y, w: sel.w, h: sel.h };
+    S.lastSnip = { x: sel.x, y: sel.y, w: sel.w, h: sel.h, shape: sel.clip ? S.snipShape : 'rect', pts: sel.clip && S.snipShape === 'free' && sn.pts ? sn.pts.map((q) => q.slice()) : null };
     const then = sn.then;
     closeSnip();
     if (then === 'save') saveCanvas(c); else if (then === 'ocr') MB.x.ocr(c);
@@ -1744,6 +1863,10 @@
     timerEl.hidden = false;
     applyInteractivity(); tickTimer();
   }
+  $('#tmMinus').onclick = () => adjustTimer(-60000);
+  $('#tmPlus').onclick = () => adjustTimer(60000);
+  $('#tmPause').onclick = () => toggleTimerPause();
+  $('#tmClose').onclick = () => closeTimer();
   function closeTimer() {
     if (!S.timer) return;
     clearInterval(S.timer.iv); S.timer = null; timerEl.hidden = true; timerEl.classList.remove('paused');
@@ -1775,6 +1898,7 @@
     const left = Math.round(rem / 1000), a = Math.abs(left);
     timerTime.textContent = (left < 0 ? '−' : '') + Math.floor(a / 60) + ':' + String(a % 60).padStart(2, '0');
     timerTime.classList.toggle('over', left <= 0);
+    $('#tmPause').textContent = S.timer.pausedLeft !== null ? 'Resume' : 'Pause';
     if (left <= 0 && !S.timer.chimed && S.timer.pausedLeft === null) { S.timer.chimed = true; timerChime(); }
   }
 
@@ -1989,6 +2113,7 @@
     fly.build(f);
     f.hidden = false;
     f.style.right = 'auto';
+    f.style.maxHeight = (H - 12) + 'px'; f.style.maxWidth = (W - 12) + 'px';
     const tr = toolbar.getBoundingClientRect(), fw = f.offsetWidth, fh = f.offsetHeight;
     let left, top;
     if (toolbar.classList.contains('horiz')) {
@@ -1998,6 +2123,9 @@
       left = tr.right + 9 + fw > W ? -fw - 9 : tr.width + 9;
       top = clamp(fly.btn.offsetTop, 6 - tr.top, H - 6 - fh - tr.top);
     }
+    // always keep the whole menu inside the window (it scrolls when it is taller than the window)
+    left = clamp(left, 6 - tr.left, Math.max(6 - tr.left, W - 6 - fw - tr.left));
+    top = clamp(top, 6 - tr.top, Math.max(6 - tr.top, H - 6 - fh - tr.top));
     f.style.left = left + 'px'; f.style.top = top + 'px';
     queueRects();
   }
@@ -2088,7 +2216,7 @@
         if (S.surface === 'screen' && !S.zoom) { toast(BLUR_HINT); return; }
         setTool('blur');
       }, { active: S.tool === 'blur' });
-      row(f, 'bucket', 'Paint bucket — fill a shape, loop, note or picture', 'G', () => setTool('bucket'), { active: S.tool === 'bucket' });
+      row(f, 'bucket', 'Paint bucket — fill a shape, loop, note or picture', 'F', () => setTool('bucket'), { active: S.tool === 'bucket' });
       row(f, 'measure', 'Crosshair & measure', 'M', () => setTool('measure'), { active: S.tool === 'measure' });
       row(f, 'protractor', 'Protractor (angle)', 'A', () => setTool('protractor'), { active: S.tool === 'protractor' });
       flySep(f);
@@ -2182,6 +2310,7 @@
 
     const menu = tbBtn('menu', 'menu', 'Menu', () => openFlyout(menuFly));
     const menuFly = makeFlyout(menu, (f) => {
+      row(f, 'pen', 'Draw with a finger (instead of moving the view)', '', () => { S.touchDraw = !S.touchDraw; toast(S.touchDraw ? 'A finger now draws' : 'A finger now moves the view'); }, { active: !!S.touchDraw });
       row(f, 'save', 'Save image…', 'Ctrl+S', saveImage);
       row(f, 'copy', 'Copy image', 'Ctrl+C', copyImage);
       row(f, 'share', 'Open in another program', '', openWith);
@@ -2198,6 +2327,7 @@
       row(f, 'save', 'Save project…', '', saveBoardFile);
       flySep(f);
       row(f, 'screens', 'Choose screen…', hk('screens'), () => MB.x.showScreens());
+      row(f, 'gear', 'Reset toolbar position', '', () => { S.cfg.general.toolbar.dock = 'float'; S.cfg.general.toolbar.mini = false; saveCfg(); applyToolbarLayout(); placeToolbar(14, 90); });
       row(f, 'gear', 'Settings…', hk('settings') || 'F10', () => MB.x.showSettings());
       row(f, 'help', 'Shortcuts & help', 'F1', showHelp);
       row(f, 'hide', 'Hide MultiBoard', hk('toggleVisible'), () => api.invoke('hide'));
@@ -2220,19 +2350,30 @@
   // orientation, docking, shrinking and the "capture only" look
   function applyToolbarLayout() {
     const t = S.cfg.general.toolbar, lite = S.runMode === 'lite';
-    const horiz = t.dock === 'top' || t.dock === 'bottom' ? true : t.dock === 'left' || t.dock === 'right' ? false : t.orient === 'h';
+    let horiz = t.dock === 'top' || t.dock === 'bottom' ? true : t.dock === 'left' || t.dock === 'right' ? false : t.orient === 'h';
     closeFlyouts();
+    toolbar.classList.remove('horiz');
+    toolbar.classList.toggle('mini', !!t.mini);
+    // a vertical toolbar taller than the window would hang off the screen: lay it out in a row instead
+    if (!horiz && !t.mini && toolbar.offsetHeight > H - 8) horiz = true;
     toolbar.classList.toggle('horiz', horiz);
     toolbar.classList.toggle('mini', !!t.mini);
     toolbar.classList.toggle('lite', lite);
-    toolbar.hidden = lite && !S.cfg.general.liteToolbar;
+    toolbar.hidden = lite && (S.quiet || !S.cfg.general.liteToolbar);
     B.mini.innerHTML = icon(t.mini ? 'pen' : 'minus');
     B.mini.title = t.mini ? 'Show the toolbar' : 'Shrink the toolbar to one button';
+    placeDocked();
+  }
+  // Put the toolbar at its docked edge, clear of the editor ribbon (top) and the page bar (bottom).
+  function placeDocked() {
+    const t = S.cfg.general.toolbar;
     const r = toolbar.getBoundingClientRect();
-    if (t.dock === 'left') placeToolbar(4, (H - r.height) / 2);
-    else if (t.dock === 'right') placeToolbar(W - r.width - 4, (H - r.height) / 2);
-    else if (t.dock === 'top') placeToolbar((W - r.width) / 2, 4);
-    else if (t.dock === 'bottom') placeToolbar((W - r.width) / 2, H - r.height - 4);
+    const topLimit = editorbar && !editorbar.hidden ? editorbar.offsetHeight + 16 : 4;
+    const botLimit = !pagebar.hidden ? pagebar.offsetHeight + 22 : 4;
+    if (t.dock === 'left') placeToolbar(4, clamp((H - r.height) / 2, topLimit, Math.max(topLimit, H - botLimit - r.height)));
+    else if (t.dock === 'right') placeToolbar(W - r.width - 4, clamp((H - r.height) / 2, topLimit, Math.max(topLimit, H - botLimit - r.height)));
+    else if (t.dock === 'top') placeToolbar((W - r.width) / 2, topLimit);
+    else if (t.dock === 'bottom') placeToolbar((W - r.width) / 2, H - r.height - botLimit);
     else placeToolbar(toolbar.offsetLeft, toolbar.offsetTop);
     queueRects();
   }
@@ -2339,7 +2480,8 @@
     sep();
     mk('', 'undo', 'Undo', undo);
     mk('', 'redo', 'Redo', redo);
-    mk('', 'power', 'Done', () => { S.editor = false; setSurface('screen'); setMode('cursor'); }, 'primary');
+    mk('', 'boards', 'Add to board', () => { closeEditor(true); toast('Added to your whiteboard as a page'); });
+    mk('', 'power', 'Done', () => closeEditor(false), 'primary');
     editorbar.addEventListener('pointerdown', (e) => e.stopPropagation());
     document.body.appendChild(editorbar);
   }
@@ -2373,7 +2515,7 @@
       return b;
     };
     const psep = () => pagebar.appendChild(el('div', 'pb-sep'));
-    mk('boards', icon('boards') + '<span class="bname"></span>', 'All whiteboards — open, create, rename', showGallery, 'boardsbtn');
+    mk('boards', icon('boards') + '<span class="bname" data-notr></span>', 'All whiteboards — open, create, rename', showGallery, 'boardsbtn');
     psep();
     BOARD_BGS.forEach((c, i) => {
       const b = mk('bg' + i, '<i></i>', BG_NAMES[i], () => setBoardBg(c), 'bgdot');
@@ -2456,6 +2598,7 @@
     }
     document.body.classList.toggle('ink-hidden', S.inkHidden);
     live.style.cursor = S.zoom && S.zoom.nav ? 'zoom-in' : S.space || t === 'pan' ? 'grab' : t === 'select' ? 'default' : t === 'text' ? 'text' : ['eraser', 'laser', 'spot'].includes(t) ? 'none' : 'crosshair';
+    if (S.cfg.general.toolbar.dock !== 'float' && B.mini) placeDocked();
     applyInteractivity();
   }
 
@@ -2466,7 +2609,14 @@
   }
   function toggleInk() {
     S.inkHidden = !S.inkHidden;
+    if (!S.inkHidden && S.inkPrev) {
+      // bring back what was on screen before it was hidden
+      const pv = S.inkPrev; S.inkPrev = null;
+      if (pv.surface === 'board' && S.surface !== 'board') setSurface('board');
+      S.mode = pv.mode === 'cursor' ? 'draw' : pv.mode;
+    }
     if (S.inkHidden) {
+      S.inkPrev = { surface: S.surface, mode: S.mode };
       // nothing is visible, so hand the mouse back to the desktop
       if (S.zoom) exitZoom();
       if (S.surface === 'board') setSurface('screen');
@@ -2495,13 +2645,35 @@
   function openModal(title, body) {
     $('#modalTitle').textContent = title;
     const mb = $('#modalBody'); mb.innerHTML = ''; mb.appendChild(body);
+    modalReturnFocus = document.activeElement;
     $('#modal').hidden = false; S.modal = true;
+    // keep the keyboard (and screen readers) inside the dialog
+    modalInert = [];
+    for (const n of document.body.children) {
+      if (n.id === 'modal' || n.id === 'toasts' || n.tagName === 'SCRIPT' || n.inert) continue;
+      n.inert = true; modalInert.push(n);
+    }
     applyInteractivity();
+    const first = mb.querySelector('input:not([readonly]), select, textarea, button') || $('#modalClose');
+    setTimeout(() => { try { first.focus({ preventScroll: true }); } catch { /* ignore */ } }, 0);
   }
+  let modalReturnFocus = null, modalInert = [];
   function closeModal() {
     $('#modal').hidden = true; S.modal = false;
+    for (const n of modalInert) n.inert = false;
+    modalInert = [];
     applyInteractivity();
+    if (modalReturnFocus && document.contains(modalReturnFocus)) { try { modalReturnFocus.focus({ preventScroll: true }); } catch { /* ignore */ } }
+    modalReturnFocus = null;
   }
+  $('#modal').addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab') return;
+    const f = [...$('#modal').querySelectorAll('button, input, select, textarea, [tabindex]:not([tabindex="-1"])')].filter((x) => !x.disabled && x.offsetParent !== null);
+    if (!f.length) return;
+    const a = f[0], z = f[f.length - 1];
+    if (e.shiftKey && document.activeElement === a) { z.focus(); e.preventDefault(); }
+    else if (!e.shiftKey && document.activeElement === z) { a.focus(); e.preventDefault(); }
+  });
   $('#modalClose').onclick = closeModal;
   $('#modal').addEventListener('pointerdown', (e) => { if (e.target.id === 'modal') closeModal(); });
 
@@ -2519,7 +2691,7 @@
     sec('Tools');
     line('Pen · Highlighter · Eraser', '1 · 2 · 3'); line('Line · Arrow · Rectangle · Ellipse', '4 · 5 · 6 · 7');
     line('Select · Hand · Text', 'V · H · T'); line('Sticky note · Laser · Spotlight', 'N · 0 · S');
-    line('Blur · Measure · Ruler · Hide ink', 'X · M · L · I'); line('Protractor · Magnifier · Settings', 'A · Z · F10'); line('Paint bucket', 'G'); line('Colours: red green blue orange yellow pink', 'R G B O Y P');
+    line('Blur · Measure · Ruler · Hide ink', 'X · M · L · I'); line('Protractor · Magnifier · Settings', 'A · Z · F10'); line('Paint bucket', 'F'); line('Colours: red green blue orange yellow pink', 'R G B O Y P');
     line('Thicker / thinner', 'Ctrl+wheel  or  [ ]');
     sec('Select tool');
     line('Move', 'Drag the object'); line('Resize', 'Drag a square (Shift on a corner = stretch)');
@@ -2545,13 +2717,19 @@
 
   // ---- board files -----------------------------------------------------------
   async function saveBoardFile() {
-    const file = await withDialog(() => api.invoke('save-board', serializeBoard()));
-    if (file) toast('Project saved', [{ label: 'Show in folder', fn: () => api.invoke('show-item', file) }]);
+    if (editing) commitText();
+    const withScreen = S.surface === 'screen' && S.screen.objects.length > 0;
+    try {
+      const file = await withDialog(() => api.invoke('save-board', serializeBoard(withScreen)));
+      if (file) toast(withScreen ? 'Project saved — the screen drawing was added as the last page' : `Project saved: "${S.boardName}"`, [{ label: 'Show in folder', fn: () => api.invoke('show-item', file) }], 6000);
+    } catch (err) { toast('Could not save the project: ' + (err.message || err), [], 8000); }
   }
   async function openBoardFile() {
-    const json = await withDialog(() => api.invoke('open-board'));
-    if (!json) return;
-    try { JSON.parse(json); await createBoard(json); } catch (err) { toast('Could not open that file: ' + err.message); }
+    let json;
+    try { json = await withDialog(() => api.invoke('open-board')); } catch (err) { toast('Could not read that file: ' + (err.message || err)); return; }
+    if (json === null || json === undefined) return;
+    if (!String(json).trim()) { toast('That file is empty'); return; }
+    try { await createBoard(json); } catch (err) { toast('Could not open that file: ' + err.message, [], 6000); }
   }
 
   // ---- paste / drop ----------------------------------------------------------
@@ -2568,6 +2746,7 @@
       S.tool = 'select'; S.mode = 'draw'; S.sel = new Set([o]);
       refreshUI();
     };
+    im.onerror = () => toast('That picture could not be read');
     im.src = src;
   }
   function readImageFile(file) {
@@ -2583,21 +2762,40 @@
     const text = e.clipboardData && e.clipboardData.getData('text/plain');
     if (text && text.trim()) {
       const [x, y] = toWorld(W / 2 - 100, H / 2 - 20);
-      addObjects([{ t: 'text', x, y, text: text.replace(/\r/g, '').slice(0, 5000), color: S.color, fs: 10 + S.sizes.text * 2 }]);
+      const clean = text.replace(/\r/g, '');
+      const MAXT = 5000;
+      const parts = [];
+      for (let i = 0; i < clean.length;) {
+        let end = Math.min(clean.length, i + MAXT);
+        if (end < clean.length) {
+          const cut = clean.lastIndexOf('\n', end);
+          if (cut > i + MAXT / 2) end = cut + 1;
+          else if (/[\ud800-\udbff]/.test(clean[end - 1])) end--; // never split a surrogate pair
+        }
+        parts.push(clean.slice(i, end)); i = end;
+      }
+      const fsz = 10 + S.sizes.text * 2;
+      addObjects(parts.map((t2, i) => ({ t: 'text', x: x + i * 40, y: y + i * 40, text: t2, color: S.color, fs: fsz })));
+      if (parts.length > 1) toast(`The text was long, so it was split into ${parts.length} text objects`, [], 5000);
       e.preventDefault();
     }
   });
   document.addEventListener('dragover', (e) => e.preventDefault());
   document.addEventListener('drop', (e) => {
     e.preventDefault();
-    for (const f of e.dataTransfer.files) if (f.type.startsWith('image/')) readImageFile(f);
+    for (const f of e.dataTransfer.files) {
+      if (f.type.startsWith('image/')) readImageFile(f);
+      else if (/\.(mboard|json)$/i.test(f.name)) {
+        f.text().then((t) => createBoard(t)).catch((err) => toast('Could not open that file: ' + err.message, [], 6000));
+      } else toast('Not a picture or MultiBoard project: ' + f.name, [], 4000);
+    }
   });
 
   // ======================================================================
   // Keyboard
   // ======================================================================
   const KEY_COLORS = { r: '#ff3b30', g: '#34c759', b: '#0a84ff', o: '#ff9500', y: '#ffd60a', p: '#ff2d92' };
-  const KEY_TOOLS = { 1: 'pen', 2: 'hl', 3: 'eraser', 4: 'line', 5: 'arrow', 6: 'rect', 7: 'ellipse', 8: 'text', 9: 'select', 0: 'laser', t: 'text', n: 'note', m: 'measure', v: 'select', h: 'pan', s: 'spot', a: 'protractor', g: 'bucket' };
+  const KEY_TOOLS = { 1: 'pen', 2: 'hl', 3: 'eraser', 4: 'line', 5: 'arrow', 6: 'rect', 7: 'ellipse', 8: 'text', 9: 'select', 0: 'laser', t: 'text', n: 'note', m: 'measure', v: 'select', h: 'pan', s: 'spot', a: 'protractor', f: 'bucket' };
 
   function onKey(e) {
     if (S.timer) {
@@ -2615,9 +2813,14 @@
       if (e.key === 'Escape' || (e.key === 'Enter' && e.ctrlKey)) { commitText(); e.preventDefault(); }
       return;
     }
+    if (S.modal && e.key === 'Escape') { closeModal(); return; }
     if (e.target && e.target.tagName === 'INPUT') return;
-    if (S.modal) { if (e.key === 'Escape') closeModal(); return; }
-    const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    if (S.modal) return;
+    if (e.isComposing) return;
+    // Letters and digits follow the physical key, so the shortcuts also work on a Hebrew keyboard layout
+    let k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    if (/^Key[A-Z]$/.test(e.code)) k = e.code.slice(3).toLowerCase();
+    else if (/^Digit\d$/.test(e.code) && !e.shiftKey) k = e.code.slice(5);
 
     if (e.ctrlKey || e.metaKey) {
       switch (k) {
@@ -2642,7 +2845,7 @@
         else if (S.tool === 'crop') setTool('select');
         else if (S.sel.size) { S.sel.clear(); requestLive(); }
         else if (S.zoom) exitZoom();
-        else if (S.editor) { S.editor = false; setSurface('screen'); setMode('cursor'); }
+        else if (S.editor) closeEditor(false);
         else if (S.surface === 'screen') setMode('cursor');
         break;
       case 'Tab': S.tab = true; break;
@@ -2786,7 +2989,8 @@
       HK = { hotkeys: r.settings.hotkeys, failed: r.failed, commands: r.commands };
       MB.initLang(r.settings.general.lang, r.locale);
     } catch { /* keep defaults */ }
-    S.runMode = S.cfg.general.mode === 'lite' ? 'lite' : 'full';
+    S.quiet = S.cfg.general.mode === 'quiet';
+    S.runMode = S.cfg.general.mode === 'lite' || S.quiet ? 'lite' : 'full';
     applyToolbarLayout();
     refreshUI();
     if (HK.failed.length) toast('Shortcuts already used by another program: ' + HK.failed.join(', '), [], 8000);
@@ -2919,7 +3123,7 @@
       await MB.f.showCaptureHistory();
       info.histModal = !$('#modal').hidden;
       closeModal();
-      S.editor = false; setSurface('screen'); setMode('cursor');
+      closeEditor(true);
     } else if (stage === 'hbar') {
       closeModal();
       S.cfg.general.toolbar.dock = 'top'; applyToolbarLayout();

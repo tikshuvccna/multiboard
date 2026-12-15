@@ -37,6 +37,9 @@
     document.documentElement.lang = he ? 'he' : 'en';
     if (!he || observer) return;
     tree(document.body);
+    // the untouched default timer title is interface text; anything the user typed is not
+    const tt = document.querySelector('.timer-title');
+    if (tt && tt.textContent.trim() === 'Break') tt.textContent = I.translate('Break');
     observer = new MutationObserver((list) => {
       for (const m of list) {
         if (m.type === 'childList') m.addedNodes.forEach(tree);

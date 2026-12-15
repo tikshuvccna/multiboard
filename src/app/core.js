@@ -533,10 +533,30 @@
       ctx.imageSmoothingQuality = 'high';
       ctx.drawImage(bg.image, 0, 0, bg.w, bg.h);
     }
-    for (const o of scene.objects) if (o !== opt.skip) MB.drawObj(ctx, o);
+    // strokes entirely outside the visible area are neither built nor painted (big boards stay fast)
+    const vx0 = -v.x / v.k, vy0 = -v.y / v.k, vx1 = vx0 + cw / (dpr * v.k), vy1 = vy0 + ch / (dpr * v.k);
+    for (const o of scene.objects) {
+      if (o === opt.skip) continue;
+      if (o.t === 'stroke' && strokeOutside(o, vx0, vy0, vx1, vy1)) continue;
+      MB.drawObj(ctx, o);
+    }
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
   };
+  const strokeBox = new WeakMap();
+  function strokeOutside(o, x0, y0, x1, y1) {
+    const pts = o.pts;
+    if (!pts || pts.length < 3) return false;
+    let b = strokeBox.get(o);
+    if (!b || b.n !== pts.length) {
+      let a = Infinity, c = Infinity, d = -Infinity, e = -Infinity;
+      for (let i = 0; i < pts.length; i += 3) { const x = pts[i], y = pts[i + 1]; if (x < a) a = x; if (x > d) d = x; if (y < c) c = y; if (y > e) e = y; }
+      const m = (o.size || 4) * 3 + 24; // pen width, glow and pressure bulge
+      b = { n: pts.length, x0: a - m, y0: c - m, x1: d + m, y1: e + m };
+      strokeBox.set(o, b);
+    }
+    return b.x1 < x0 || b.x0 > x1 || b.y1 < y0 || b.y0 > y1;
+  }
 
   MB.isDark = function (hex) {
     const n = parseInt(String(hex).slice(1), 16);
@@ -884,10 +904,43 @@
     }
     return d + ` L${f2(pts[(n - 1) * 3])} ${f2(pts[(n - 1) * 3 + 1])}`;
   }
+  // gradients for rainbow objects are collected here while one SVG is built
+  let svgDefs = null, svgGradN = 0;
+  function svgPaint(o) {
+    if (!isRainbow(o) || !svgDefs) return o.color;
+    const b = MB.localBounds(o), id = 'rb' + (svgGradN++);
+    let stops = '';
+    for (let i = 0; i <= 6; i++) stops += `<stop offset="${f2(i / 6)}" stop-color="hsl(${(((o.hue || 0) + i * 60) % 360).toFixed(0)} 96% 56%)"/>`;
+    svgDefs.push(`<linearGradient id="${id}" gradientUnits="userSpaceOnUse" x1="${f2(b.x)}" y1="${f2(b.y)}" x2="${f2(b.x + (b.w || 1))}" y2="${f2(b.y + (b.h || 1))}">${stops}</linearGradient>`);
+    return `url(#${id})`;
+  }
+  // variable-width (pressure) ink as filled outlines: one capsule per sample pair
+  function svgCapsuleD(out, i0, i1) {
+    if (i1 <= i0) { const x = out[i0 * 3], y = out[i0 * 3 + 1], r = out[i0 * 3 + 2]; return `M${f2(x - r)} ${f2(y)} a${f2(r)} ${f2(r)} 0 1 0 ${f2(r * 2)} 0 a${f2(r)} ${f2(r)} 0 1 0 ${f2(-r * 2)} 0Z`; }
+    let d = '';
+    for (let i = i0; i < i1; i++) {
+      const x0 = out[i * 3], y0 = out[i * 3 + 1], r0 = out[i * 3 + 2];
+      const x1 = out[i * 3 + 3], y1 = out[i * 3 + 4], r1 = out[i * 3 + 5];
+      const a1 = Math.atan2(y1 - y0, x1 - x0) - Math.PI / 2;
+      const px = x1 + r1 * Math.cos(a1), py = y1 + r1 * Math.sin(a1);
+      const qx = x1 - r1 * Math.cos(a1), qy = y1 - r1 * Math.sin(a1);
+      const rx = x0 - r0 * Math.cos(a1), ry = y0 - r0 * Math.sin(a1);
+      const sx = x0 + r0 * Math.cos(a1), sy = y0 + r0 * Math.sin(a1);
+      d += `M${f2(px)} ${f2(py)}A${f2(r1)} ${f2(r1)} 0 0 1 ${f2(qx)} ${f2(qy)}L${f2(rx)} ${f2(ry)}A${f2(r0)} ${f2(r0)} 0 0 1 ${f2(sx)} ${f2(sy)}Z`;
+    }
+    return d;
+  }
+  function svgPatternDef(bg, id) {
+    const dark = MB.isDark(bg.color), col = dark ? '#ffffff' : '#000028', op = dark ? 0.12 : 0.1, sp = 32;
+    if (bg.pattern === 'dots') return `<pattern id="${id}" patternUnits="userSpaceOnUse" width="${sp}" height="${sp}"><rect x="${sp / 2 - 1.1}" y="${sp / 2 - 1.1}" width="2.2" height="2.2" fill="${col}" fill-opacity="${dark ? 0.22 : 0.2}"/></pattern>`;
+    const vert = bg.pattern === 'grid' || bg.pattern === 'axis';
+    return `<pattern id="${id}" patternUnits="userSpaceOnUse" width="${sp}" height="${sp}"><path d="${vert ? `M0.5 0V${sp}` : ''}M0 0.5H${sp}" stroke="${col}" stroke-opacity="${op}" stroke-width="1" fill="none"/></pattern>`;
+  }
   function svgBoxEl(o) {
     const x = Math.min(o.x1, o.x2), y = Math.min(o.y1, o.y2), w = Math.abs(o.x2 - o.x1), h = Math.abs(o.y2 - o.y1);
     const cx = x + w / 2, cy = y + h / 2;
-    const style = o.fill ? `fill="${escXml(o.color)}" stroke="none"` : `fill="none" stroke="${escXml(o.color)}" stroke-width="${f2(o.size)}" stroke-linejoin="round" stroke-linecap="round"`;
+    const pc = svgPaint(o);
+    const style = o.fill ? `fill="${escXml(pc)}" stroke="none"` : `fill="none" stroke="${escXml(pc)}" stroke-width="${f2(o.size)}" stroke-linejoin="round" stroke-linecap="round"`;
     const polyPts = (n, rot, inner) => {
       const m = inner ? n * 2 : n, pts = [];
       for (let i = 0; i < m; i++) {
@@ -916,14 +969,26 @@
     }
   }
   MB.sceneToSvg = function (sc, W, H) {
+    // Blur only re-samples pixels that are already drawn; an SVG would keep the original readable underneath.
+    if (sc.objects.some((o) => o.t === 'blur')) throw new Error('This page uses Blur or Pixelate. An SVG would still contain the hidden content, so export it as a picture (PNG) or PDF instead.');
+    svgDefs = []; svgGradN = 0;
     let b = MB.unionBounds(sc.objects);
     const onlyImage = sc.objects.length && sc.objects.every((o) => o.t === 'image');
     if (!b) b = { x: -sc.view.x / sc.view.k, y: -sc.view.y / sc.view.k, w: W / sc.view.k, h: H / sc.view.k };
     else if (!onlyImage) b = { x: b.x - 32, y: b.y - 32, w: b.w + 64, h: b.h + 64 };
     const out = [`<svg xmlns="http://www.w3.org/2000/svg" viewBox="${f2(b.x)} ${f2(b.y)} ${f2(b.w)} ${f2(b.h)}" width="${Math.max(1, Math.round(b.w))}" height="${Math.max(1, Math.round(b.h))}">`];
+    const defsAt = out.length; out.push('');
     if (sc.bg && sc.bg.color) {
       const op = sc.bg.alpha === undefined ? 1 : sc.bg.alpha;
       out.push(`<rect x="${f2(b.x)}" y="${f2(b.y)}" width="${f2(b.w)}" height="${f2(b.h)}" fill="${escXml(sc.bg.color)}"${op < 1 ? ` fill-opacity="${f2(op)}"` : ''}/>`);
+      if (sc.bg.pattern && sc.bg.pattern !== 'none') {
+        svgDefs.push(svgPatternDef(sc.bg, 'bgpat'));
+        out.push(`<rect x="${f2(b.x)}" y="${f2(b.y)}" width="${f2(b.w)}" height="${f2(b.h)}" fill="url(#bgpat)"/>`);
+        if (sc.bg.pattern === 'axis') {
+          const dark = MB.isDark(sc.bg.color), col = dark ? '#ffffff' : '#000028', ax = sc.bg.ax || 0, ay = sc.bg.ay || 0;
+          out.push(`<path d="M${f2(ax)} ${f2(b.y)}V${f2(b.y + b.h)}M${f2(b.x)} ${f2(ay)}H${f2(b.x + b.w)}" stroke="${col}" stroke-opacity="${dark ? 0.8 : 0.75}" stroke-width="1.6" fill="none"/>`);
+        }
+      }
     }
     const wrapRot = (o, inner) => {
       if (!o.rot) return inner;
@@ -943,8 +1008,23 @@
           for (let i = 0; i < o.pts.length; i += 3) lp.push(`${f2(o.pts[i])},${f2(o.pts[i + 1])}`);
           s += `<polygon points="${lp.join(' ')}" fill="${escXml(o.fillC)}"/>`;
         }
-        const op = o.hl ? ' stroke-opacity="0.4"' : '';
-        s += `<path d="${svgStrokeD(o.pts)}" fill="none" stroke="${escXml(o.color)}" stroke-width="${f2(o.size)}" stroke-linecap="round" stroke-linejoin="round"${op}/>`;
+        const pressure = !!o.pr && !o.hl;
+        if (isRainbow(o) && !o.hl) {
+          const rs = resample(o.pts, o.size, pressure), m = rs.length / 3, chunkLen = Math.max(3, o.size * 0.7);
+          const hueAt = (len) => `hsl(${(((o.hue || 0) + len * 0.9) % 360).toFixed(0)} 96% 56%)`;
+          if (m === 1) s += `<path d="${svgCapsuleD(rs, 0, 0)}" fill="${hueAt(0)}"/>`;
+          let i0 = 0, acc = 0, total = 0;
+          for (let i = 1; i < m; i++) {
+            acc += Math.hypot(rs[i * 3] - rs[i * 3 - 3], rs[i * 3 + 1] - rs[i * 3 - 2]);
+            if (acc >= chunkLen || i === m - 1) { s += `<path d="${svgCapsuleD(rs, i0, i)}" fill="${hueAt(total)}"/>`; total += acc; acc = 0; i0 = i; }
+          }
+        } else if (pressure) {
+          const rs = resample(o.pts, o.size, true);
+          s += `<path d="${svgCapsuleD(rs, 0, rs.length / 3 - 1)}" fill="${escXml(o.color)}"/>`;
+        } else {
+          const op = o.hl ? ' stroke-opacity="0.4"' : '';
+          s += `<path d="${svgStrokeD(o.pts)}" fill="none" stroke="${escXml(o.color)}" stroke-width="${f2(o.size)}" stroke-linecap="round" stroke-linejoin="round"${op}/>`;
+        }
         out.push(s);
       } else if (o.t === 'line') {
         out.push(wrapRot(o, `<line x1="${f2(o.x1)}" y1="${f2(o.y1)}" x2="${f2(o.x2)}" y2="${f2(o.y2)}" stroke="${escXml(o.color)}" stroke-width="${f2(o.size)}" stroke-linecap="round"/>`));
@@ -975,7 +1055,8 @@
         for (let i = 0; i < L.lines.length; i++) {
           const rtl = isRtl(L.lines[i]);
           const tx = o.x + L.pad + (rtl ? L.tw : 0), ty = o.y + L.pad + i * L.lh + o.fs * 0.92;
-          s += `<text x="${f2(tx)}" y="${f2(ty)}" fill="${escXml(o.color)}" font-family="Segoe UI, Arial, sans-serif" font-size="${f2(o.fs)}"${rtl ? ' direction="rtl" text-anchor="end"' : ''}>${escXml(L.lines[i])}</text>`;
+          // with direction=rtl, "start" is the RIGHT edge, which is where tx is
+          s += `<text x="${f2(tx)}" y="${f2(ty)}" fill="${escXml(o.note ? o.color : svgPaint(o))}" font-family="Segoe UI, Arial, sans-serif" font-size="${f2(o.fs)}"${rtl ? ' direction="rtl" text-anchor="start" unicode-bidi="embed"' : ''} xml:space="preserve">${escXml(L.lines[i])}</text>`;
         }
         out.push(wrapRot(o, `<g>${s}</g>`));
       } else if (o.t === 'image') {
@@ -988,6 +1069,8 @@
       }
     }
     out.push('</svg>');
+    if (svgDefs.length) out[defsAt] = `<defs>${svgDefs.join('')}</defs>`;
+    svgDefs = null;
     return out.join('\n');
   };
 })();
