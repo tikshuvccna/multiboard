@@ -17,32 +17,35 @@ for (const sw of String(process.env.MB_SWITCHES || '').split(';').filter(Boolean
 const perf = (m) => { if (process.env.MB_PERF) try { fs.appendFileSync(process.env.MB_PERF, m + ' ' + process.uptime().toFixed(3) + '\n'); } catch {} };
 
 // Every action that can have a global shortcut: [label, command sent to the window, default key]
+// Layout: the main modes use Shift+Alt+<letter> (like Ink2Go); screenshots follow PicPick's PrintScreen family;
+// F6 / F9 are the toolbar and pause keys (Ink2Go, Camtasia). Everything else is a single key inside a mode.
 const COMMANDS = {
-  draw: ['Draw on the screen (on / off)', 'draw', 'Ctrl+2'],
-  zoom: ['Zoom the screen', 'zoom', 'Ctrl+1'],
-  liveZoom: ['Live zoom (the screen keeps moving)', 'livezoom', 'Ctrl+7'],
-  board: ['Whiteboard (on / off)', 'board', 'Ctrl+4'],
+  draw: ['Draw on the screen (on / off)', 'draw', 'Shift+Alt+A'],
+  zoom: ['Zoom the screen', 'zoom', 'Shift+Alt+M'],
+  liveZoom: ['Live zoom (the screen keeps moving)', 'livezoom', 'Shift+Alt+L'],
+  board: ['Whiteboard (on / off)', 'board', 'Shift+Alt+B'],
+  toolbar: ['Show / hide the toolbar', 'toolbar', 'F6'],
   whiteboard: ['White board', 'whiteboard', ''],
   blackboard: ['Black board', 'blackboard', ''],
   eye: ['Hide / show all ink', 'eye', ''],
   toggleVisible: ['Hide / show MultiBoard completely', '', 'Alt+Shift+H'],
-  snip: ['Capture region (uses the output setting)', 'snip', 'Ctrl+6'],
-  snipSave: ['Capture region to a file', 'snip-save', 'Ctrl+Shift+6'],
+  snip: ['Capture region (uses the output setting)', 'snip', 'Shift+Alt+S'],
+  snipSave: ['Capture region to a file', 'snip-save', ''],
   captureFull: ['Capture full screen', 'capture-full', 'PrintScreen'],
   captureRegion: ['Capture region (second key)', 'snip', 'Shift+PrintScreen'],
   captureWindow: ['Capture a window', 'capture-window', ''],
-  captureFixed: ['Capture fixed-size region', 'capture-fixed', ''],
-  captureFreehand: ['Capture freehand shape', 'capture-free', ''],
+  captureFixed: ['Capture fixed-size region', 'capture-fixed', 'Shift+Ctrl+PrintScreen'],
+  captureFreehand: ['Capture freehand shape', 'capture-free', 'Shift+Ctrl+Alt+PrintScreen'],
   captureRepeat: ['Repeat last capture', 'capture-repeat', ''],
-  captureActive: ['Capture the active window', 'capture-active', ''],
-  captureControl: ['Capture a window control (hover and press Enter)', 'capture-control', ''],
-  captureScroll: ['Scrolling capture (pick the area that scrolls)', 'capture-scroll', ''],
+  captureActive: ['Capture the active window', 'capture-active', 'Alt+PrintScreen'],
+  captureControl: ['Capture a window control (hover and press Enter)', 'capture-control', 'Ctrl+PrintScreen'],
+  captureScroll: ['Scrolling capture (pick the area that scrolls)', 'capture-scroll', 'Ctrl+Alt+PrintScreen'],
   capturePin: ['Capture & pin region on screen', 'capture-pin', ''],
   captureHistory: ['Recent captures history', 'capture-history', ''],
-  pinWindow: ['Pin / unpin active window on top', 'pin-window', 'Ctrl+Shift+T'],
+  pinWindow: ['Pin / unpin active window on top', 'pin-window', 'Ctrl+Alt+P'],
   recordRegion: ['Record a region of the screen', 'record-region', ''],
   webcam: ['Webcam bubble (on / off)', 'webcam', ''],
-  demoType: ['DemoType: type the next prepared text', 'demotype', 'Ctrl+8'],
+  demoType: ['DemoType: type the next prepared text', 'demotype', 'Ctrl+Alt+D'],
   mirror: ['DemoMirror: show this screen on another monitor', 'mirror', ''],
   colorPicker: ['Colour picker', 'color-pick', ''],
   colorPalette: ['Colour palette', 'palette', ''],
@@ -51,17 +54,27 @@ const COMMANDS = {
   protractor: ['Protractor', 'protractor', ''],
   crosshair: ['Crosshair & measure', 'crosshair', ''],
   spotlight: ['Spotlight', 'spot', ''],
-  record: ['Record the screen (start / stop)', 'record', 'Ctrl+5'],
-  pause: ['Pause / resume recording', 'pause', ''],
-  timer: ['Break timer', 'timer', 'Ctrl+3'],
+  record: ['Record the screen (start / stop)', 'record', 'Shift+Alt+R'],
+  pause: ['Pause / resume recording (active only while recording)', 'pause', 'F9'],
+  timer: ['Break timer', 'timer', 'Shift+Alt+T'],
   screens: ['Choose which screen to draw on', 'screens', ''],
   settings: ['Settings', 'settings', ''],
+};
+
+// Bump when the default layout changes: shortcuts the user never edited move to the new defaults,
+// shortcuts they changed themselves are kept.
+const HOTKEY_LAYOUT = 2;
+const OLD_DEFAULTS_V1 = {
+  draw: 'Ctrl+2', zoom: 'Ctrl+1', liveZoom: 'Ctrl+7', board: 'Ctrl+4', snip: 'Ctrl+6', snipSave: 'Ctrl+Shift+6',
+  captureFull: 'PrintScreen', captureRegion: 'Shift+PrintScreen', pinWindow: 'Ctrl+Shift+T', demoType: 'Ctrl+8',
+  record: 'Ctrl+5', timer: 'Ctrl+3', toggleVisible: 'Alt+Shift+H',
 };
 
 function defaults() {
   const hotkeys = {};
   for (const [k, v] of Object.entries(COMMANDS)) hotkeys[k] = v[2];
   return {
+    hotkeyLayout: HOTKEY_LAYOUT,
     hotkeys,
     general: { mode: 'ask', lang: 'auto', sleepWhenIdle: false, sleepAfter: 60, liteToolbar: true, startWithWindows: false, displayId: null, toolbar: { orient: 'v', dock: 'float', mini: false } },
     capture: { output: 'editor', cursor: false, alwaysCopy: true, darken: true, delay: 0, sound: false, loupe: true, loupeZoom: 8, loupeGrid: true, history: true, fullDisplay: false },
@@ -122,7 +135,17 @@ function loadSettings() {
   settings = defaults();
   try {
     const raw = fs.readFileSync(settingsFile(), 'utf8').replace(/^\uFEFF/, '');
-    merge(settings, JSON.parse(raw));
+    const saved = JSON.parse(raw);
+    merge(settings, saved);
+    if (saved && saved.hotkeyLayout !== HOTKEY_LAYOUT) {
+      const fresh = defaults().hotkeys;
+      for (const k of Object.keys(COMMANDS)) {
+        const was = saved.hotkeys && typeof saved.hotkeys[k] === 'string' ? saved.hotkeys[k] : undefined;
+        // never edited (still the old default, or never saved) -> take the new default
+        if (was === undefined || was === (OLD_DEFAULTS_V1[k] || '')) settings.hotkeys[k] = fresh[k];
+      }
+      settings.hotkeyLayout = HOTKEY_LAYOUT;
+    }
   } catch (err) {
     // If settings.json exists but is corrupt, back it up instead of silently wiping it
     if (err && err.code !== 'ENOENT') {
@@ -161,10 +184,23 @@ function registerHotkeys() {
   for (const [name, def] of Object.entries(COMMANDS)) {
     const acc = settings.hotkeys[name];
     if (!acc) continue;
+    if (name === 'pause' && !rec) continue; // F9 etc. only belongs to us while a recording runs
     const fn = name === 'toggleVisible' ? toggleVisible : () => send(def[1]);
     let ok = false;
     try { ok = globalShortcut.register(acc, fn); } catch { ok = false; }
     if (!ok) failedHotkeys.push(acc);
+  }
+}
+// The pause key (F9 by default) is a plain key, so it is only taken from other programs while a recording runs.
+function syncPauseKey() {
+  if (selfTestDir) return;
+  const acc = settings.hotkeys.pause;
+  if (!acc) return;
+  try { globalShortcut.unregister(acc); } catch { /* not registered */ }
+  if (rec) {
+    let ok = false;
+    try { ok = globalShortcut.register(acc, () => send('pause')); } catch { ok = false; }
+    if (!ok && !failedHotkeys.includes(acc)) failedHotkeys.push(acc);
   }
 }
 function applyStartup() {
@@ -288,7 +324,7 @@ function runSelfTest() {
     const results = {};
     try {
       await delay(900);
-      for (const stage of ['screen', 'flyout', 'board', 'select', 'shapes', 'tools', 'palette', 'settings', 'hbar', 'newtools', 'menus', 'menus2', 'dialogs', 'mirror']) {
+      for (const stage of ['screen', 'flyout', 'board', 'select', 'shapes', 'tools', 'palette', 'settings', 'hbar', 'newtools', 'menus', 'menus2', 'dialogs', 'mirror', 'keys']) {
         results[stage] = await win.webContents.executeJavaScript(`MB.selfTest(${JSON.stringify(stage)})`);
         await delay(450);
         const img = await win.webContents.capturePage();
@@ -813,6 +849,7 @@ function registerIpc() {
     const state = { file, stream, err: null };
     stream.on('error', (err) => { state.err = err; });
     rec = state;
+    syncPauseKey();
     return file;
   });
   ipcMain.handle('rec-chunk', (_e, buf) => {
@@ -824,6 +861,7 @@ function registerIpc() {
     if (!rec) return null;
     const r = rec;
     rec = null;
+    syncPauseKey();
     if (r.err) { try { r.stream.destroy(); } catch {} throw r.err; }
     await new Promise((res, rej) => {
       r.stream.once('error', rej);

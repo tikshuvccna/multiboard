@@ -28,7 +28,7 @@
   const BG_NAMES = ['White (W)', 'Black (K)', 'Green chalkboard', 'Cream paper', 'Navy', 'Graphite'];
   const PATTERNS = ['none', 'grid', 'dots', 'lines', 'axis'];
   const SHAPES = ['line', 'arrow', 'darrow', 'elbow', 'earrow', 'rect', 'rrect', 'ellipse', 'tri', 'diamond', 'pent', 'hex', 'oct', 'star', 'star6', 'burst', 'bubble'];
-  const SHAPE_NAMES = { line: 'Line (4)', arrow: 'Arrow (5)', darrow: 'Double arrow', elbow: 'Elbow connector', earrow: 'Elbow arrow', rect: 'Rectangle (6)', rrect: 'Rounded rectangle', ellipse: 'Ellipse (7)', tri: 'Triangle', diamond: 'Diamond', pent: 'Pentagon', hex: 'Hexagon', oct: 'Octagon', star: 'Star', star6: 'Six-point star', burst: 'Burst', bubble: 'Speech bubble' };
+  const SHAPE_NAMES = { line: 'Line (L)', arrow: 'Arrow (A)', darrow: 'Double arrow', elbow: 'Elbow connector', earrow: 'Elbow arrow', rect: 'Rectangle (R)', rrect: 'Rounded rectangle', ellipse: 'Ellipse (O)', tri: 'Triangle', diamond: 'Diamond', pent: 'Pentagon', hex: 'Hexagon', oct: 'Octagon', star: 'Star', star6: 'Six-point star', burst: 'Burst', bubble: 'Speech bubble' };
   const UNITS = { px: 1, mm: 96 / 25.4, cm: 96 / 2.54, in: 96 };
   const MORE = ['note', 'laser', 'spot', 'stamp', 'glyph', 'blur', 'measure', 'protractor', 'bucket'];
   const FX = [['', 'Solid'], ['rainbow', 'Rainbow'], ['glow', 'Glow'], ['neon', 'Neon rainbow']];
@@ -51,7 +51,10 @@
     fill: false,
     assist: false,
     inkHidden: false,
-    screen: newScene(),
+    screen: newScene(), // the page of the on-screen drawing that is showing (always one of spages)
+    spages: [], // pages of the on-screen drawing; filled right after S exists
+    spage: 0,
+    clip: null, // objects copied with Ctrl+C / Ctrl+X
     pages: [newScene({ color: '#ffffff', pattern: 'none' })],
     page: 0,
     boardId: '',
@@ -87,6 +90,7 @@
     tab: false,
     mouse: { x: -100, y: -100 },
   };
+  S.spages = [S.screen];
   MB.S = S;
 
   let G = null; // active pointer gesture
@@ -383,7 +387,7 @@
   function serializeBoard(withScreen) {
     const pages = S.pages.map((p) => ({ objects: p.objects, view: p.view, bg: p.bg }));
     // "Save project" while the screen is active: keep the screen drawing as an extra last page
-    if (withScreen && S.screen && S.screen.objects.length) pages.push({ objects: S.screen.objects, view: S.screen.view, bg: { color: '#ffffff', pattern: 'none' } });
+    if (withScreen) for (const sp of S.spages) if (sp.objects.length) pages.push({ objects: sp.objects, view: sp.view, bg: { color: '#ffffff', pattern: 'none' } });
     return JSON.stringify({ v: 1, page: S.page, pages });
   }
   // Validate and build a board without touching the current state; throws a readable error
@@ -552,6 +556,26 @@
     const copies = [...S.sel].map((o) => MB.transform(o, { dx: 24, dy: 24 }));
     addObjects(copies);
     S.sel = new Set(copies);
+  }
+  // Ctrl+C / Ctrl+X copy the selected objects; a short marker on the system clipboard tells Ctrl+V that they are the latest copy
+  function copySelection(cut) {
+    if (!S.sel.size) return false;
+    S.clip = [...S.sel].map((o) => MB.transform(o, { dx: 0, dy: 0 }));
+    S.clipTag = 'mb-clip-' + Date.now();
+    S.pasteN = 0;
+    api.invoke('copy-text', S.clipTag).catch(() => {});
+    if (cut) deleteSelection();
+    toast(cut ? 'Cut' : 'Copied', [], 900);
+    return true;
+  }
+  function pasteSelection() {
+    if (!S.clip || !S.clip.length) return false;
+    const n = ++S.pasteN * 24;
+    const copies = S.clip.map((o) => MB.transform(o, { dx: n, dy: n }));
+    addObjects(copies);
+    S.tool = 'select'; S.mode = 'draw'; S.sel = new Set(copies);
+    refreshUI(); requestLive();
+    return true;
   }
   function reorderSelection(toFront) {
     if (!S.sel.size) return;
@@ -840,6 +864,18 @@
     d.focus();
     if (existing) { document.getSelection().selectAllChildren(d); requestRender(); }
   }
+  function textSize(dir) {
+    if (!editing || editing.note) return;
+    editing.fs = clamp(Math.round(editing.fs * (dir > 0 ? 1.15 : 1 / 1.15)), 8, 400);
+    editing.el.style.fontSize = editing.fs * cur().view.k + 'px';
+    S.sizes.text = clamp(Math.round((editing.fs - 10) / 2), 1, 60); // remember it for the next text
+  }
+  function textColor(c) {
+    if (!editing) return;
+    editing.color = c;
+    editing.el.style.color = c;
+    setColor(c);
+  }
   function commitText() {
     const e = editing;
     if (!e) return;
@@ -982,6 +1018,11 @@
         if (o && !S.sel.has(o)) { if (!e.shiftKey) S.sel.clear(); S.sel.add(o); }
         if (!o && inFrame(x, y)) o = true;
         if (o) {
+          if (e.ctrlKey && !e.shiftKey && S.sel.size) {
+            // Ctrl+drag: the original stays, a copy is dragged away
+            const copies = [...S.sel].map((it) => MB.transform(it, { dx: 0, dy: 0 }));
+            addObjects(copies); S.sel = new Set(copies);
+          }
           const orig = [...S.sel], objs = cur().objects;
           G = { type: 'move', x0: x, y0: y, orig, curr: orig.slice(), idxs: orig.map((it) => objs.indexOf(it)), dirty: false };
         }
@@ -1137,9 +1178,10 @@
         break;
       }
       case 'pan':
+        // a right-click that did not drag opens the round quick menu (Esc or C go back to the mouse)
         if (!g.moved && g.btn === 2) {
-          if (S.zoom) exitZoom();
-          else if (S.surface === 'screen') setMode('cursor');
+          if (MB.x && MB.x.radial) MB.x.radial(g.sx, g.sy);
+          else leaveToCursor();
         }
         refreshUI();
         break;
@@ -1234,7 +1276,7 @@
   function reportRects() {
     const rs = [];
     if (S.hold > 0) { sendRects(rs); return; }
-    for (const n of document.querySelectorAll('#toolbar:not([hidden]), .flyout:not([hidden]), .toast, .hitui:not([hidden])')) {
+    for (const n of document.querySelectorAll('#toolbar:not([hidden]), #pagebar:not([hidden]), .flyout:not([hidden]), .toast, .hitui:not([hidden])')) {
       const r = n.getBoundingClientRect();
       if (r.width && r.height) rs.push({ x: r.left, y: r.top, w: r.width, h: r.height });
     }
@@ -1266,6 +1308,12 @@
     S.measure = null; S.cropTarget = null;
     S.mode = 'draw';
     refreshUI(); requestLive();
+  }
+  // "mouse mode": leave zoom or the whiteboard if needed and hand the mouse back to the desktop
+  function leaveToCursor() {
+    if (S.zoom) exitZoom();
+    if (S.surface === 'board') setSurface('screen');
+    setMode('cursor');
   }
   function setColor(c) { S.color = c; restyleSelection(); refreshUI(); }
   function setFx(fx) { S.fx = fx; restyleSelection(); refreshUI(); }
@@ -1315,6 +1363,38 @@
       S.pages.splice(Math.min(at, S.pages.length), 0, removed); gotoPage(at);
     } }], 6000);
   }
+  // ---- pages of the on-screen drawing (like Ink2Go's "New page") -----------------
+  function screenGoto(i) {
+    if (editing) commitText();
+    if (S.zoom) exitZoom();
+    S.spage = clamp(i, 0, S.spages.length - 1);
+    S.screen = S.spages[S.spage];
+    S.sel.clear(); G = null; S.measure = null;
+    refreshUI(); render();
+  }
+  function screenAddPage() {
+    if (editing) commitText();
+    if (S.zoom) exitZoom();
+    S.spages.splice(S.spage + 1, 0, newScene());
+    S.mode = 'draw'; S.inkHidden = false;
+    screenGoto(S.spage + 1); // the page bar shows "2 / 2"
+  }
+  function screenDeletePage() {
+    if (S.spages.length === 1) { clearAll(); return; }
+    const removed = S.spages.splice(S.spage, 1)[0], at = S.spage, owner = S.spages;
+    screenGoto(Math.min(S.spage, S.spages.length - 1));
+    toast('Page deleted', [{ label: 'Undo', fn: () => {
+      if (S.spages !== owner) return;
+      S.spages.splice(Math.min(at, S.spages.length), 0, removed); screenGoto(at);
+    } }], 6000);
+  }
+  // one set of page keys for both the whiteboard and the screen drawing
+  const newPage = () => (S.surface === 'board' ? addPage() : screenAddPage());
+  const removePage = () => (S.surface === 'board' ? deletePage() : screenDeletePage());
+  const pageIndex = () => (S.surface === 'board' ? S.page : S.spage);
+  const pageTo = (i) => (S.surface === 'board' ? gotoPage(i) : screenGoto(i));
+  const pageStep = (d) => pageTo(pageIndex() + d);
+
   function fitView() {
     const sc = cur(), b = MB.unionBounds(sc.objects);
     if (!b) { sc.view = { x: 0, y: 0, k: 1 }; } else {
@@ -2184,10 +2264,10 @@
     });
     tbBtn('eye', 'eye', 'Hide / show everything drawn (I)', toggleInk);
     tbBtn('select', 'cursor', 'Select — move, resize, rotate (V)', () => setTool('select'));
-    tbBtn('pan', 'pan', 'Hand — drag to move around the board (H)', () => setTool('pan'));
-    tbBtn('pen', 'pen', 'Pen — pressure sensitive (1)', () => setTool('pen'));
-    tbBtn('hl', 'hl', 'Highlighter (2)', () => setTool('hl'));
-    tbBtn('eraser', 'eraser', 'Eraser (3)', () => setTool('eraser'));
+    tbBtn('pan', 'pan', 'Hand — drag to move around the board (Space)', () => setTool('pan'));
+    tbBtn('pen', 'pen', 'Pen — pressure sensitive (P)', () => setTool('pen'));
+    tbBtn('hl', 'hl', 'Highlighter (H)', () => setTool('hl'));
+    tbBtn('eraser', 'eraser', 'Eraser (E)', () => setTool('eraser'));
 
     const shapes = tbBtn('shapes', S.shapeTool, 'Shapes and lines', () => { setTool(S.shapeTool); openFlyout(shapesFly); });
     const shapesFly = makeFlyout(shapes, (f) => {
@@ -2208,19 +2288,19 @@
     const more = tbBtn('more', 'more', 'More tools', () => openFlyout(moreFly));
     const moreFly = makeFlyout(more, (f) => {
       row(f, 'note', 'Sticky note', 'N', () => setTool('note'), { active: S.tool === 'note' });
-      row(f, 'laser', 'Laser pointer', '0', () => setTool('laser'), { active: S.tool === 'laser' });
-      row(f, 'spot', 'Spotlight', 'S', () => setTool('spot'), { active: S.tool === 'spot' });
+      row(f, 'laser', 'Laser pointer', 'Q', () => setTool('laser'), { active: S.tool === 'laser' });
+      row(f, 'spot', 'Spotlight', 'D', () => setTool('spot'), { active: S.tool === 'spot' });
       row(f, 'stamp', 'Numbered step', '', () => setTool('stamp'), { active: S.tool === 'stamp' });
       row(f, 'glyph', 'Picture stamps…', '', () => MB.x.showStamps(), { active: S.tool === 'glyph' });
-      row(f, 'blur', 'Blur / pixelate area', 'X', () => {
+      row(f, 'blur', 'Blur / pixelate area', 'Shift+X', () => {
         if (S.surface === 'screen' && !S.zoom) { toast(BLUR_HINT); return; }
         setTool('blur');
       }, { active: S.tool === 'blur' });
       row(f, 'bucket', 'Paint bucket — fill a shape, loop, note or picture', 'F', () => setTool('bucket'), { active: S.tool === 'bucket' });
       row(f, 'measure', 'Crosshair & measure', 'M', () => setTool('measure'), { active: S.tool === 'measure' });
-      row(f, 'protractor', 'Protractor (angle)', 'A', () => setTool('protractor'), { active: S.tool === 'protractor' });
+      row(f, 'protractor', 'Protractor (angle)', 'G', () => setTool('protractor'), { active: S.tool === 'protractor' });
       flySep(f);
-      row(f, 'ruler', 'Ruler (straight edge)', 'L', toggleRuler, { check: S.ruler.on });
+      row(f, 'ruler', 'Ruler (straight edge)', 'U', toggleRuler, { check: S.ruler.on });
       row(f, 'magic', 'Ink to shape', '', () => { S.assist = !S.assist; refreshUI(); }, { check: S.assist });
       row(f, 'timer', `Fading ink: ${S.fade ? S.fade + ' s' : 'off'}`, '', () => { S.fade = FADES[(FADES.indexOf(S.fade) + 1) % FADES.length]; }, { keep: () => moreFly });
       row(f, 'hide', 'Hide ink on screen', 'I', toggleInk, { check: S.inkHidden });
@@ -2271,7 +2351,7 @@
 
     tbBtn('undo', 'undo', 'Undo (Ctrl+Z)', undo);
     tbBtn('redo', 'redo', 'Redo (Ctrl+Y)', redo);
-    tbBtn('clear', 'trash', 'Erase everything (E)', clearAll);
+    tbBtn('clear', 'trash', 'Erase everything (X)', clearAll);
     sep();
     tbBtn('board', 'board', 'Whiteboard on / off', () => toggleBoard());
 
@@ -2315,16 +2395,18 @@
       row(f, 'copy', 'Copy image', 'Ctrl+C', copyImage);
       row(f, 'share', 'Open in another program', '', openWith);
       row(f, 'print', 'Print…', 'Ctrl+P', () => printImage(false));
+      row(f, 'print', 'Print all pages…', 'Ctrl+Shift+P', () => printImage(true));
       flySep(f);
+      row(f, 'plus', 'New page', 'Ctrl+N', newPage);
       row(f, 'pdf', 'This page as PDF…', '', () => exportPdf(true));
-      row(f, 'pdf', 'All pages as one PDF…', '', () => exportPdf(false));
+      row(f, 'pdf', 'All pages as one PDF…', 'Ctrl+Shift+E', () => exportPdf(false));
       row(f, 'pdf', 'This page as SVG…', '', exportSvg);
-      row(f, 'save', 'All pages as pictures…', '', saveAllImages);
+      row(f, 'save', 'All pages as pictures…', 'Ctrl+Shift+S', saveAllImages);
       row(f, 'trash', 'Delete all pages', '', deleteAllPages);
       flySep(f);
       row(f, 'boards', 'All whiteboards…', '', showGallery);
       row(f, 'folder', 'Open project…', '', openBoardFile);
-      row(f, 'save', 'Save project…', '', saveBoardFile);
+      row(f, 'save', 'Save project…', 'Ctrl+Alt+S', saveBoardFile);
       flySep(f);
       row(f, 'screens', 'Choose screen…', hk('screens'), () => MB.x.showScreens());
       row(f, 'gear', 'Reset toolbar position', '', () => { S.cfg.general.toolbar.dock = 'float'; S.cfg.general.toolbar.mini = false; saveCfg(); applyToolbarLayout(); placeToolbar(14, 90); });
@@ -2514,15 +2596,16 @@
       b.onclick = fn; pagebar.appendChild(b); PB[id] = b;
       return b;
     };
-    const psep = () => pagebar.appendChild(el('div', 'pb-sep'));
-    mk('boards', icon('boards') + '<span class="bname" data-notr></span>', 'All whiteboards — open, create, rename', showGallery, 'boardsbtn');
-    psep();
+    // items marked "bo" belong to the whiteboard only; the page buttons also serve the on-screen drawing
+    const psep = (cls) => pagebar.appendChild(el('div', 'pb-sep' + (cls ? ' ' + cls : '')));
+    mk('boards', icon('boards') + '<span class="bname" data-notr></span>', 'All whiteboards — open, create, rename', showGallery, 'boardsbtn bo');
+    psep('bo');
     BOARD_BGS.forEach((c, i) => {
-      const b = mk('bg' + i, '<i></i>', BG_NAMES[i], () => setBoardBg(c), 'bgdot');
+      const b = mk('bg' + i, '<i></i>', BG_NAMES[i], () => setBoardBg(c), 'bgdot bo');
       b.firstChild.style.background = c;
     });
     const custom = document.createElement('input');
-    custom.type = 'color'; custom.className = 'bgcustom'; custom.title = 'Any background colour';
+    custom.type = 'color'; custom.className = 'bgcustom bo'; custom.title = 'Any background colour';
     custom.oninput = () => setBoardBg(custom.value);
     pagebar.appendChild(custom);
     mk('pattern', icon('grid'), 'Background: plain / grid / dots / lines / axes', () => {
@@ -2531,24 +2614,24 @@
       if (bg.pattern === 'axis') [bg.ax, bg.ay] = toWorld(W / 2, H / 2);
       scheduleSave(); render();
       toast('Background: ' + { none: 'plain', grid: 'grid', dots: 'dots', lines: 'lines', axis: 'x / y axes' }[bg.pattern], [], 1400);
-    });
+    }, 'bo');
     mk('glass', icon('glass'), 'See-through board — the live screen stays visible behind it', () => {
       const bg = cur().bg, steps = [1, 0.8, 0.5, 0.2];
       bg.alpha = steps[(steps.indexOf(bg.alpha === undefined ? 1 : bg.alpha) + 1) % steps.length];
       scheduleSave(); render();
       toast(bg.alpha === 1 ? 'Solid board' : `See-through board: ${Math.round((1 - bg.alpha) * 100)}% of the live screen shows`, [], 1800);
-    });
-    psep();
-    mk('prev', icon('prev'), 'Previous page (PgUp)', () => gotoPage(S.page - 1));
+    }, 'bo');
+    psep('bo');
+    mk('prev', icon('prev'), 'Previous page (PgUp)', () => pageStep(-1));
     PB.label = pagebar.appendChild(el('div', 'pb-label'));
-    mk('next', icon('next'), 'Next page (PgDn)', () => gotoPage(S.page + 1));
-    mk('add', icon('plus'), 'New page', () => addPage());
-    mk('del', icon('trash'), 'Delete this page', deletePage);
-    psep();
-    mk('zout', icon('minus'), 'Zoom out (Ctrl −)', () => zoomAt(W / 2, H / 2, 1 / 1.25));
-    mk('zoom', '100%', 'Zoom — click to reset to 100% (Ctrl 0)', () => zoomAt(W / 2, H / 2, 1 / cur().view.k));
-    mk('zin', icon('plus'), 'Zoom in (Ctrl +)', () => zoomAt(W / 2, H / 2, 1.25));
-    mk('fit', icon('region'), 'Fit everything on screen', fitView);
+    mk('next', icon('next'), 'Next page (PgDn)', () => pageStep(1));
+    mk('add', icon('plus'), 'New page (Ctrl+N)', () => newPage());
+    mk('del', icon('trash'), 'Delete this page (Ctrl+W)', removePage);
+    psep('bo');
+    mk('zout', icon('minus'), 'Zoom out (Ctrl −)', () => zoomAt(W / 2, H / 2, 1 / 1.25), 'bo');
+    mk('zoom', '100%', 'Zoom — click to reset to 100% (Ctrl 0)', () => zoomAt(W / 2, H / 2, 1 / cur().view.k), 'bo');
+    mk('zin', icon('plus'), 'Zoom in (Ctrl +)', () => zoomAt(W / 2, H / 2, 1.25), 'bo');
+    mk('fit', icon('region'), 'Fit everything on screen', fitView, 'bo');
   }
   function refreshZoomLabel() {
     if (PB.zoom) { const k = cur().view.k * 100; PB.zoom.textContent = (k < 10 ? k.toFixed(1) : Math.round(k)) + '%'; }
@@ -2583,7 +2666,10 @@
     sw.style.boxShadow = S.fx === 'glow' || S.fx === 'neon' ? `0 0 9px 2px ${S.fx === 'neon' ? '#ff5ad2' : S.color}` : '';
     refreshRec();
 
-    pagebar.hidden = S.surface !== 'board';
+    // the page bar shows for the whiteboard, and for the on-screen drawing once it has more than one page
+    pagebar.hidden = !(S.surface === 'board' || (S.mode === 'draw' && !S.zoom));
+    pagebar.classList.toggle('screenpages', S.surface !== 'board');
+    if (PB.label && S.surface !== 'board') PB.label.textContent = `${S.spage + 1} / ${S.spages.length}`;
     if (editorbar) {
       editorbar.hidden = !(S.surface === 'board' && S.editor);
       for (const k of ['arrow', 'rect', 'pen', 'hl', 'text', 'stamp', 'blur']) {
@@ -2602,6 +2688,14 @@
     applyInteractivity();
   }
 
+  // F6: hide the toolbar for a clean screen while presenting or recording, and bring it back
+  function toggleToolbar() {
+    S.tbHidden = !S.tbHidden;
+    toolbar.style.display = S.tbHidden ? 'none' : '';
+    if (S.tbHidden) closeFlyouts();
+    queueRects();
+    if (S.tbHidden) toast('Toolbar hidden. Show it again with: ' + (hk('toolbar') || 'F6'), [], 2200);
+  }
   function toggleRuler() {
     S.ruler.on = !S.ruler.on;
     if (S.ruler.on && S.mode !== 'draw') S.mode = 'draw';
@@ -2681,30 +2775,43 @@
     const d = el('div', 'help');
     const sec = (t) => d.appendChild(el('h4', '', t));
     const line = (a, k) => { const r = el('div'); r.append(el('span', '', a), el('kbd', '', k)); d.appendChild(r); };
-    sec('Anywhere in Windows');
-    line('Draw on the screen (on / off)', hk('draw')); line('Zoom the screen', hk('zoom'));
-    line('Live zoom', hk('liveZoom')); line('DemoType — type the next prepared text', hk('demoType')); line('Every other shortcut', 'Settings → Hotkeys (F10)');
-    line('Whiteboard', hk('board')); line('Capture a region (to clipboard)', hk('snip'));
-    line('Capture a region (to a file)', hk('snipSave')); line('Capture the full screen', hk('captureFull'));
-    line('Record the screen (start / stop)', hk('record')); line('Break timer', hk('timer'));
-    line('Hide / show MultiBoard', hk('toggleVisible'));
-    sec('Tools');
-    line('Pen · Highlighter · Eraser', '1 · 2 · 3'); line('Line · Arrow · Rectangle · Ellipse', '4 · 5 · 6 · 7');
-    line('Select · Hand · Text', 'V · H · T'); line('Sticky note · Laser · Spotlight', 'N · 0 · S');
-    line('Blur · Measure · Ruler · Hide ink', 'X · M · L · I'); line('Protractor · Magnifier · Settings', 'A · Z · F10'); line('Paint bucket', 'F'); line('Colours: red green blue orange yellow pink', 'R G B O Y P');
+    sec('Anywhere in Windows (main modes)');
+    line('Draw on the screen (on / off)', hk('draw')); line('Whiteboard', hk('board'));
+    line('Zoom the screen', hk('zoom')); line('Live zoom', hk('liveZoom'));
+    line('Record the screen (start / stop)', hk('record')); line('Pause / resume the recording', hk('pause'));
+    line('Break timer', hk('timer')); line('Show / hide the toolbar', hk('toolbar'));
+    line('Hide / show MultiBoard', hk('toggleVisible')); line('Every other shortcut', 'Settings → Hotkeys (F10)');
+    sec('Screenshots');
+    line('Capture a region', hk('snip') + '  ·  ' + hk('captureRegion')); line('Capture the full screen', hk('captureFull'));
+    line('Capture the active window', hk('captureActive')); line('Capture a window control', hk('captureControl'));
+    line('Scrolling capture', hk('captureScroll')); line('Fixed region · Freehand', hk('captureFixed') + '  ·  ' + hk('captureFreehand'));
+    line('Pin window · DemoType', hk('pinWindow') + '  ·  ' + hk('demoType'));
+    sec('Tools (one key, inside a mode)');
+    line('Pen · Highlighter · Eraser', 'P · H · E'); line('Line · Arrow · Rectangle · Ellipse', 'L · A · R · O');
+    line('Select · Text · Sticky note', 'V · T · N'); line('Laser · Spotlight', 'Q · D');
+    line('Clear the page · Blur', 'X · Shift+X'); line('Measure · Paint bucket · Protractor', 'M · F · G');
+    line('Ruler · Hide ink · Magnifier', 'U · I · Z'); line('Hand (move around)', 'Space+drag  or  right-drag');
+    line('Capture a region', 'S'); line('Back to the mouse cursor', 'C  or  Esc');
+    line('Colours: black blue red green yellow orange pink white', '1 2 3 4 5 6 7 8'); line('Menu of colours and tools', 'Right-click');
     line('Thicker / thinner', 'Ctrl+wheel  or  [ ]');
+    line('Bigger / smaller text · text colour while typing', 'Ctrl + / Ctrl −  ·  Ctrl+1…8');
     sec('Select tool');
-    line('Move', 'Drag the object'); line('Resize', 'Drag a square (Shift on a corner = stretch)');
+    line('Move', 'Drag the object'); line('Drag a copy', 'Ctrl+drag'); line('Resize', 'Drag a square (Shift on a corner = stretch)');
     line('Rotate', 'Drag the round knob (Shift = 15° steps)'); line('Edit a text or note', 'Double-click it');
     line('Delete · Duplicate · Select all', 'Del · Ctrl+D · Ctrl+A'); line('Recolour', 'Pick a colour or ink style');
+    line('Copy · Cut · Paste', 'Ctrl+C · Ctrl+X · Ctrl+V');
     sec('While drawing');
     line('Straight line / arrow with the pen', 'Shift / Ctrl+Shift + drag'); line('Rectangle / ellipse with the pen', 'Ctrl / Tab + drag');
-    line('Undo · Redo', 'Ctrl+Z · Ctrl+Y'); line('Erase everything', 'E');
-    line('White board · Black board', 'W · K'); line('Back to the mouse cursor', 'Esc  or  right-click');
-    line('Save image · Copy image', 'Ctrl+S · Ctrl+C'); line('Paste an image or text', 'Ctrl+V');
+    line('Undo · Redo', 'Ctrl+Z · Ctrl+Y'); line('White board · Black board', 'W · K');
+    line('Copy the whole picture', 'Ctrl+C with nothing selected  or  Ctrl+Shift+C');
+    line('Save image · All pages · Project', 'Ctrl+S · Ctrl+Shift+S · Ctrl+Alt+S'); line('Print · Print all pages', 'Ctrl+P · Ctrl+Shift+P');
+    line('All pages as one PDF', 'Ctrl+Shift+E'); line('Paste an image or text', 'Ctrl+V');
+    sec('Pages (screen drawing and whiteboard)');
+    line('New page · Delete page', 'Ctrl+N · Ctrl+W'); line('Next · Previous page', 'PgDn · PgUp');
+    line('First · Last page', 'Home · End');
     sec('Whiteboard & zoom');
-    line('Zoom in / out', 'Wheel, pinch, Ctrl + / −'); line('Move around', 'Hand tool, Space+drag, right-drag');
-    line('Pages', 'PgUp · PgDn'); line('Rotate the ruler', 'Wheel over it (Shift = 15°)');
+    line('Zoom in / out', 'Wheel, pinch, Ctrl + / −'); line('Reset the view', 'Ctrl+0');
+    line('Rotate the ruler', 'Wheel over it (Shift = 15°)');
     const p = el('p', '', 'Pen tablets: pressure comes through Windows Ink — keep “Use Windows Ink” ticked in Wacom Tablet Properties. The eraser end of the pen erases automatically. Global shortcuts can be changed in the settings file (tray icon → Open settings file), then restart.');
     d.appendChild(p);
     if (HK.failed.length) {
@@ -2718,7 +2825,7 @@
   // ---- board files -----------------------------------------------------------
   async function saveBoardFile() {
     if (editing) commitText();
-    const withScreen = S.surface === 'screen' && S.screen.objects.length > 0;
+    const withScreen = S.surface === 'screen' && S.spages.some((p) => p.objects.length > 0);
     try {
       const file = await withDialog(() => api.invoke('save-board', serializeBoard(withScreen)));
       if (file) toast(withScreen ? 'Project saved — the screen drawing was added as the last page' : `Project saved: "${S.boardName}"`, [{ label: 'Show in folder', fn: () => api.invoke('show-item', file) }], 6000);
@@ -2756,6 +2863,7 @@
   }
   document.addEventListener('paste', (e) => {
     if (editing || overlayActive()) return;
+    if (S.clip && e.clipboardData && e.clipboardData.getData('text/plain') === S.clipTag && pasteSelection()) { e.preventDefault(); return; }
     const items = [...(e.clipboardData ? e.clipboardData.items : [])];
     const img = items.find((i) => i.type.startsWith('image/'));
     if (img) { readImageFile(img.getAsFile()); e.preventDefault(); return; }
@@ -2794,8 +2902,11 @@
   // ======================================================================
   // Keyboard
   // ======================================================================
-  const KEY_COLORS = { r: '#ff3b30', g: '#34c759', b: '#0a84ff', o: '#ff9500', y: '#ffd60a', p: '#ff2d92' };
-  const KEY_TOOLS = { 1: 'pen', 2: 'hl', 3: 'eraser', 4: 'line', 5: 'arrow', 6: 'rect', 7: 'ellipse', 8: 'text', 9: 'select', 0: 'laser', t: 'text', n: 'note', m: 'measure', v: 'select', h: 'pan', s: 'spot', a: 'protractor', f: 'bucket' };
+  // Inside a mode a single key does the job. Tools use the first letter of their name (like Ink2Go: P pen,
+  // H highlighter, T text, E eraser, C cursor, X clear); colours sit on the number row.
+  // ordered by how useful they are: black, blue, red, green, yellow, orange, pink, white last
+  const KEY_COLORS = { 1: '#000000', 2: '#0a84ff', 3: '#ff3b30', 4: '#34c759', 5: '#ffd60a', 6: '#ff9500', 7: '#ff2d92', 8: '#ffffff' };
+  const KEY_TOOLS = { p: 'pen', h: 'hl', e: 'eraser', l: 'line', a: 'arrow', r: 'rect', o: 'ellipse', t: 'text', n: 'note', v: 'select', q: 'laser', d: 'spot', m: 'measure', f: 'bucket', g: 'protractor' };
 
   function onKey(e) {
     if (S.timer) {
@@ -2811,6 +2922,13 @@
     if (S.snip) { if (e.key === 'Escape') closeSnip(); return; }
     if (editing) {
       if (e.key === 'Escape' || (e.key === 'Enter' && e.ctrlKey)) { commitText(); e.preventDefault(); }
+      else if (e.ctrlKey && !e.altKey) {
+        // Ctrl + / Ctrl - change the text size while typing; Ctrl+1..8 change its colour
+        const dg = /^Digit\d$/.test(e.code) ? e.code.slice(5) : '';
+        if (e.key === '+' || e.key === '=' || e.code === 'NumpadAdd') { textSize(1); e.preventDefault(); }
+        else if (e.key === '-' || e.code === 'NumpadSubtract') { textSize(-1); e.preventDefault(); }
+        else if (KEY_COLORS[dg]) { textColor(KEY_COLORS[dg]); e.preventDefault(); }
+      }
       return;
     }
     if (S.modal && e.key === 'Escape') { closeModal(); return; }
@@ -2826,11 +2944,17 @@
       switch (k) {
         case 'z': e.shiftKey ? redo() : undo(); break;
         case 'y': redo(); break;
-        case 'c': copyImage(); break;
-        case 's': saveImage(); break;
+        // with something selected Ctrl+C copies it; with nothing selected it copies the whole picture (ZoomIt), Ctrl+Shift+C always does
+        case 'c': if (e.shiftKey || !copySelection(false)) copyImage(); break;
+        case 'x': copySelection(true); break;
+        case 'v': return; // the paste event does the work
+        case 's': if (e.altKey) saveBoardFile(); else if (e.shiftKey) saveAllImages(); else saveImage(); break;
+        case 'e': if (!e.shiftKey) return; exportPdf(false); break;
         case 'a': S.tool = 'select'; S.mode = 'draw'; S.sel = new Set(cur().objects); refreshUI(); requestLive(); break;
         case 'd': duplicateSelection(); break;
-        case 'p': printImage(false); break;
+        case 'p': printImage(e.shiftKey); break;
+        case 'n': newPage(); break;
+        case 'w': removePage(); break;
         case '=': case '+': if (viewEnabled()) zoomAt(W / 2, H / 2, 1.25); break;
         case '-': if (viewEnabled()) zoomAt(W / 2, H / 2, 0.8); break;
         case '0': if (viewEnabled()) zoomAt(W / 2, H / 2, 1 / cur().view.k); break;
@@ -2854,21 +2978,25 @@
       case 'F1': showHelp(); break;
       case 'F10': MB.x.showSettings(); break;
       case 'z': MB.x.toggleMagnifier(); break;
-      case 'PageDown': if (S.surface === 'board') gotoPage(S.page + 1); break;
-      case 'PageUp': if (S.surface === 'board') gotoPage(S.page - 1); break;
+      case 'PageDown': pageStep(1); break;
+      case 'PageUp': pageStep(-1); break;
+      case 'Home': pageTo(0); break;
+      case 'End': pageTo(Infinity); break;
       case 'ArrowUp': if (S.zoom && S.zoom.nav) { S.zoom.target = clamp(S.zoom.target * 1.25, 1, 12); zoomNav(); } break;
       case 'ArrowDown': if (S.zoom && S.zoom.nav) { S.zoom.target = clamp(S.zoom.target * 0.8, 1, 12); zoomNav(); } break;
       case '[': case '-': changeSize(-1); break;
       case ']': case '=': case '+': changeSize(1); break;
-      case 'e': clearAll(); break;
-      case 'w': toggleBoard(BOARD_BGS[0]); break;
-      case 'k': toggleBoard(BOARD_BGS[1]); break;
-      case 'l': toggleRuler(); break;
-      case 'i': toggleInk(); break;
-      case 'x':
-        if (S.surface === 'screen' && !S.zoom) toast(BLUR_HINT);
+      case 'x': // X clears the page (Ink2Go); Shift+X is the blur tool
+        if (!e.shiftKey) clearAll();
+        else if (S.surface === 'screen' && !S.zoom) toast(BLUR_HINT);
         else setTool('blur');
         break;
+      case 'c': leaveToCursor(); break; // back to the mouse (Ink2Go: Cursor)
+      case 's': startSnip('region'); break; // capture a region of the screen
+      case 'w': toggleBoard(BOARD_BGS[0]); break;
+      case 'k': toggleBoard(BOARD_BGS[1]); break;
+      case 'u': toggleRuler(); break;
+      case 'i': toggleInk(); break;
       default:
         if (KEY_COLORS[k]) setColor(KEY_COLORS[k]);
         else if (KEY_TOOLS[k]) setTool(KEY_TOOLS[k]);
@@ -2926,6 +3054,7 @@
       case 'whiteboard': toggleBoard(BOARD_BGS[0]); break;
       case 'blackboard': toggleBoard(BOARD_BGS[1]); break;
       case 'eye': toggleInk(); break;
+      case 'toolbar': toggleToolbar(); break;
       case 'spot': setTool('spot'); break;
       case 'screens': MB.x.showScreens(); break;
       case 'settings': MB.x.showSettings(); break;
@@ -3004,6 +3133,9 @@
     S, api, el, icon, clamp, sleep, toast, openModal, closeModal, withDialog, setColor, setTool, cur, toWorld, replaceOne, addObjects,
     refreshUI, requestRender, requestLive, savePrefs, restorePrefs, canvasBytes, bmpToCanvas, encodeCanvas, saveCanvas, startSnip, applyToolbarLayout, saveCfg, queueRects,
     annotateCanvas, setMode, grab, handleCapture, cropCanvas, closeFlyouts, applyInteractivity, hk, dims: () => ({ W, H, dpr }),
+    // used by the round menu (radial.js)
+    changeSize, clearAll, undo, redo, newPage, toggleBoard, toggleToolbar, leaveToCursor, sizeKey, curSize,
+    isShape: (t) => SHAPES.includes(t), keyColors: KEY_COLORS,
     setHK: (r) => { S.cfg = r.settings; HK = { hotkeys: r.settings.hotkeys, failed: r.failed, commands: HK.commands }; },
     getHK: () => HK,
   };
@@ -3055,6 +3187,86 @@
     } else if (stage === 'settings') {
       closeModal();
       await MB.x.showSettings('hotkeys');
+    } else if (stage === 'keys') {
+      // keyboard layout: single keys inside a mode, pages on the screen drawing, copy / cut / paste, round menu
+      closeModal(); closeFlyouts();
+      if (S.surface !== 'screen') setSurface('screen');
+      S.spages = [newScene()]; S.spage = 0; S.screen = S.spages[0]; S.mode = 'draw'; S.zoom = null;
+      const kd = (code, o) => document.dispatchEvent(new KeyboardEvent('keydown', Object.assign({ code, key: code.replace(/^Key|^Digit/, ''), bubbles: true, cancelable: true }, o || {})));
+      const ok = {};
+      kd('KeyP'); ok.p = S.tool === 'pen';
+      kd('KeyH'); ok.h = S.tool === 'hl';
+      kd('KeyE'); ok.e = S.tool === 'eraser';
+      kd('KeyL'); ok.l = S.tool === 'line';
+      kd('KeyA'); ok.a = S.tool === 'arrow';
+      kd('KeyR'); ok.r = S.tool === 'rect';
+      kd('KeyO'); ok.o = S.tool === 'ellipse';
+      kd('KeyD'); ok.d = S.tool === 'spot';
+      kd('Digit2'); ok.blue = S.color === '#0a84ff';
+      kd('Digit8'); ok.white = S.color === '#ffffff';
+      kd('Digit3'); ok.red = S.color === '#ff3b30';
+      kd('Digit1'); ok.black = S.color === '#000000';
+      setTool('pen');
+      drag([[200, 200], [260, 240], [320, 200]]);
+      ok.drew = cur().objects.length === 1;
+      kd('KeyX'); ok.clearX = cur().objects.length === 0;
+      kd('KeyZ', { ctrlKey: true }); ok.undoClear = cur().objects.length === 1;
+      // pages
+      kd('KeyN', { ctrlKey: true });
+      ok.newPage = S.spages.length === 2 && S.spage === 1 && S.screen === S.spages[1] && S.screen.objects.length === 0;
+      refreshUI(); ok.pagebarShown = !pagebar.hidden && getComputedStyle(PB.boards).display === 'none' && PB.label.textContent === '2 / 2';
+      setTool('rect'); drag([[400, 300], [520, 380]]);
+      ok.page2Obj = S.spages[1].objects.length === 1 && S.spages[0].objects.length === 1;
+      kd('PageUp'); ok.pageUp = S.spage === 0 && S.screen === S.spages[0];
+      kd('End'); ok.end = S.spage === 1;
+      kd('Home'); ok.home = S.spage === 0;
+      kd('PageDown'); ok.pageDown = S.spage === 1;
+      // copy, cut, paste
+      kd('KeyA', { ctrlKey: true }); ok.selAll = S.sel.size === 1;
+      kd('KeyC', { ctrlKey: true }); ok.copied = !!S.clip && S.clip.length === 1;
+      const dt = new DataTransfer(); dt.setData('text/plain', S.clipTag);
+      document.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+      ok.pasted = cur().objects.length === 2;
+      kd('KeyX', { ctrlKey: true }); ok.cut = cur().objects.length === 1 || cur().objects.length === 0;
+      info.afterCut = cur().objects.length;
+      // Ctrl+drag copies
+      setTool('select'); S.sel.clear();
+      const before = cur().objects.length;
+      if (before) {
+        const b = MB.bounds(cur().objects[0]);
+        const cx = b.x, cy = b.y + b.h / 2; // on the outline: an empty rectangle is only hit on its line
+        drag([[cx, cy], [cx + 60, cy + 60], [cx + 120, cy + 120]], { ctrlKey: true });
+        ok.ctrlDrag = cur().objects.length === before + 1;
+      }
+      // delete page on a second page
+      kd('KeyW', { ctrlKey: true }); ok.deletePage = S.spages.length === 1;
+      // the round menu
+      S.mode = 'draw'; refreshUI();
+      ev('pointerdown', 700, 500, { button: 2, buttons: 2 }); ev('pointerup', 700, 500, { button: 2, buttons: 0 });
+      const rm = document.querySelector('.radial');
+      ok.radial = !!rm && rm.querySelectorAll('.ri').length === 24;
+      if (rm) {
+        const cols = rm.querySelectorAll('.ri.rc');
+        cols[1].click(); ok.radialColour = S.color === '#0a84ff' && !document.querySelector('.radial');
+        ev('pointerdown', 700, 500, { button: 2, buttons: 2 }); ev('pointerup', 700, 500, { button: 2, buttons: 0 });
+        document.querySelector('.radial .ri.rt').click(); ok.radialTool = S.tool === 'pen' && !document.querySelector('.radial');
+        ev('pointerdown', 700, 500, { button: 2, buttons: 2 }); ev('pointerup', 700, 500, { button: 2, buttons: 0 });
+        const s0 = S.sizes.pen; document.querySelectorAll('.radial .rb')[1].click(); ok.radialSize = S.sizes.pen > s0;
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }));
+        ok.radialEsc = !document.querySelector('.radial');
+      }
+      kd('KeyC'); ok.cursorKey = S.mode === 'cursor';
+      S.mode = 'draw'; setTool('text'); startText(300, 300, false);
+      const fs0 = editing.fs;
+      kd('Equal', { key: '=', ctrlKey: true }); ok.textBigger = editing && editing.fs > fs0;
+      kd('Minus', { key: '-', ctrlKey: true }); kd('Minus', { key: '-', ctrlKey: true }); ok.textSmaller = editing && editing.fs < fs0;
+      kd('Digit2', { key: '2', ctrlKey: true }); ok.textColour = editing && editing.color === '#0a84ff';
+      commitText(); setTool('pen');
+      ok.pageBarAlways = !document.getElementById('pagebar').hidden;
+      info.ok = ok; info.failed = Object.keys(ok).filter((k) => !ok[k]);
+      S.mode = 'draw'; setTool('pen'); kd('KeyN', { ctrlKey: true }); // leave a second page and the round menu open for the screenshot
+      ev('pointerdown', W / 2, H / 2, { button: 2, buttons: 2 }); ev('pointerup', W / 2, H / 2, { button: 2, buttons: 0 });
+      refreshUI(); render(); drawLive();
     } else if (stage === 'newtools') {
       closeModal(); closeFlyouts();
       if (S.surface !== 'board') toggleBoard();

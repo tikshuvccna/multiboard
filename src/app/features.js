@@ -444,7 +444,7 @@
     const why = [];
     if (tb && !tb.hidden) why.push('toolbar'); if (S.mode !== 'cursor') why.push('mode'); if (S.surface !== 'screen') why.push('board');
     if (S.zoom) why.push('zoom'); if (S.rec) why.push('recording'); if (S.timer) why.push('timer'); if (S.snip) why.push('capture');
-    if (S.modal) why.push('dialog'); if (S.dialog) why.push('filedialog'); if (S.hold > 0) why.push('hold'); if (S.screen.objects.length) why.push('ink');
+    if (S.modal) why.push('dialog'); if (S.dialog) why.push('filedialog'); if (S.hold > 0) why.push('hold'); if (S.spages.some((p) => p.objects.length)) why.push('ink');
     if (cam) why.push('webcam'); if (pins.length) why.push('pin'); if (wc) why.push('control'); if (typing) why.push('typing'); if (st.liveZoom) why.push('livezoom'); if (st.magnifier) why.push('magnifier');
     if (document.querySelector('.toast')) why.push('toast');
     return why;
