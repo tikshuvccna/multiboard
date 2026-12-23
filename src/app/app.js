@@ -112,21 +112,139 @@
   function resize() {
     W = innerWidth; H = innerHeight; dpr = devicePixelRatio || 1;
     for (const c of [main, live]) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
+    shown = null; freeLiveInk();
     if (!S.ruler.x) { S.ruler.x = W / 2; S.ruler.y = H / 2; }
     render(); drawLive(); queueRects();
     if (typeof applyToolbarLayout === 'function' && B.mini) applyToolbarLayout();
   }
 
-  let renderQueued = false;
-  function requestRender() {
+  // The main canvas keeps its picture between frames, so most changes only repaint what they touch:
+  //   requestRender()      something changed anywhere: paint everything
+  //   requestDirty(boxes)  only these areas changed (world units)
+  //   requestAppend(objs)  objects were added on top of everything else
+  //   requestView()        only the view moved: shift the picture and fill in the edges
+  //   requestZoom()        the view was zoomed: on a page full of ink, stretch the picture until the movement stops
+  let renderQueued = false, wantFull = false, wantView = false, dirtyBox = null, appended = [];
+  let shown = null; // what the main canvas holds right now: { sc, bg, x, y, k }
+  function queueRender() {
     if (renderQueued) return;
     renderQueued = true;
-    requestAnimationFrame(() => { renderQueued = false; render(); });
+    requestAnimationFrame(() => { renderQueued = false; flushRender(); });
   }
+  function requestRender() { wantFull = true; queueRender(); }
+  function requestView() { dropMoveLayer(); wantView = true; queueRender(); }
+  // is there so much ink that painting all of it takes longer than a frame? (glow counts more)
+  function heavy(objs) {
+    let n = 0;
+    for (const o of objs) { n += (o.pts ? o.pts.length : 30) * (o.fx === 'glow' || o.fx === 'neon' ? 4 : 1); if (n > 9000) return true; }
+    return false;
+  }
+  let wantZoom = false, zoomSnap = null, zoomTimer = 0;
+  function requestZoom() {
+    dropMoveLayer();
+    if (!heavy(cur().objects)) { requestRender(); return; }
+    clearTimeout(zoomTimer);
+    zoomTimer = setTimeout(() => { if (zoomSnap) requestRender(); }, 140);
+    wantZoom = true; queueRender();
+  }
+  function dropZoomSnap() {
+    wantZoom = false;
+    if (!zoomSnap) return;
+    clearTimeout(zoomTimer); zoomSnap.c.width = zoomSnap.c.height = 0; zoomSnap = null;
+  }
+  function stretchPicture() {
+    const sc = cur(), v = sc.view;
+    if (!zoomSnap) {
+      if (!shown || shown.sc !== sc || shown.bg !== sc.bg) return false;
+      const c = document.createElement('canvas'); c.width = main.width; c.height = main.height;
+      c.getContext('2d').drawImage(main, 0, 0);
+      zoomSnap = { ...shown, c };
+    }
+    const z = zoomSnap, f = v.k / z.k;
+    if (z.sc !== sc || z.bg !== sc.bg || f > 6 || f < 0.15) return false; // too far from the picture: paint for real
+    MB.renderScene(ctx, { objects: [], bg: sc.bg }, { dpr, view: v });
+    ctx.setTransform(f, 0, 0, f, (v.x - z.x * f) * dpr, (v.y - z.y * f) * dpr);
+    ctx.clearRect(0, 0, z.c.width, z.c.height); // a see-through board must not be laid down twice
+    ctx.drawImage(z.c, 0, 0);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    shown = null;
+    return true;
+  }
+  // Dragging a lot of ink: what stays is painted once, what moves becomes a picture that follows the mouse (on top of the
+  // rest until it is dropped).
+  function startMoveLayer(g) {
+    const sc = cur(), v = sc.view, q = dpr * v.k, cw = main.width, ch = main.height;
+    if (!heavy(sc.objects) || sc.objects.some((o) => o.t === 'blur')) return;
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const b of paintBoxes(g.curr)) { x0 = Math.min(x0, b[0]); y0 = Math.min(y0, b[1]); x1 = Math.max(x1, b[2]); y1 = Math.max(y1, b[3]); }
+    // up to half a window outside the visible part, for objects dragged in from the side
+    x0 = Math.floor(Math.max(-cw / 2, x0 * q + v.x * dpr)); y0 = Math.floor(Math.max(-ch / 2, y0 * q + v.y * dpr));
+    x1 = Math.ceil(Math.min(cw * 1.5, x1 * q + v.x * dpr)); y1 = Math.ceil(Math.min(ch * 1.5, y1 * q + v.y * dpr));
+    if (x1 <= x0 || y1 <= y0 || (x1 - x0) * (y1 - y0) < cw * ch * 0.25) return; // a small area is quick to repaint
+    const c = document.createElement('canvas'); c.width = x1 - x0; c.height = y1 - y0;
+    const mine = new Set(g.curr);
+    MB.renderScene(c.getContext('2d'), { objects: sc.objects.filter((o) => mine.has(o)), bg: null }, { dpr, view: { x: v.x - x0 / dpr, y: v.y - y0 / dpr, k: v.k } });
+    g.layer = { c, x: x0, y: y0 };
+    render();
+  }
+  function dropMoveLayer() {
+    if (!G || !G.layer) return;
+    G.layer.c.width = G.layer.c.height = 0; G.layer = null;
+    requestRender();
+  }
+  const skipNow = () => (G && G.layer ? new Set(G.curr) : editing && editing.existing);
+  function requestAppend(objs) { if (appended.length > 200) wantFull = true; else appended.push(...objs); queueRender(); }
+  function requestDirty(boxes) {
+    for (const b of boxes) {
+      if (!dirtyBox) dirtyBox = b.slice();
+      else { dirtyBox[0] = Math.min(dirtyBox[0], b[0]); dirtyBox[1] = Math.min(dirtyBox[1], b[1]); dirtyBox[2] = Math.max(dirtyBox[2], b[2]); dirtyBox[3] = Math.max(dirtyBox[3], b[3]); }
+    }
+    queueRender();
+  }
+  const paintBoxes = (objs) => { const q = dpr * cur().view.k; return objs.map((o) => MB.paintBox(o, q)); };
   function render() {
-    const sc = cur();
-    MB.renderScene(ctx, sc, { dpr, view: sc.view, skip: editing && editing.existing });
+    const sc = cur(), v = sc.view;
+    wantFull = wantView = false; dirtyBox = null; appended = [];
+    dropZoomSnap();
+    MB.renderScene(ctx, sc, { dpr, view: v, skip: skipNow() });
+    shown = { sc, bg: sc.bg, x: v.x, y: v.y, k: v.k };
     requestLive();
+  }
+  // returns false when only a complete repaint gives the right picture
+  function renderPart() {
+    const sc = cur(), v = sc.view, cw = main.width, ch = main.height;
+    if (wantFull || !shown || shown.sc !== sc || shown.bg !== sc.bg || shown.k !== v.k) return false;
+    const opt = { dpr, view: v, skip: skipNow() };
+    const dx = (v.x - shown.x) * dpr, dy = (v.y - shown.y) * dpr, moved = Math.abs(dx) > 0.001 || Math.abs(dy) > 0.001;
+    const blur = sc.objects.some((o) => o.t === 'blur'); // blur reads the pixels around it, so parts of it cannot be redone alone
+    if (moved) {
+      const ix = Math.round(dx), iy = Math.round(dy);
+      if (blur || dirtyBox || appended.length || Math.abs(dx - ix) > 0.02 || Math.abs(dy - iy) > 0.02 || Math.abs(ix) > cw * 0.7 || Math.abs(iy) > ch * 0.7) return false;
+      ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = 'copy'; ctx.drawImage(main, ix, iy); ctx.globalCompositeOperation = 'source-over';
+      if (ix) MB.renderScene(ctx, sc, { ...opt, clip: ix > 0 ? [0, 0, ix, ch] : [cw + ix, 0, cw, ch] });
+      if (iy) MB.renderScene(ctx, sc, { ...opt, clip: iy > 0 ? [0, 0, cw, iy] : [0, ch + iy, cw, ch] });
+      shown.x = v.x; shown.y = v.y;
+      return true;
+    }
+    if (dirtyBox && appended.length) { requestDirty(paintBoxes(appended)); appended = []; } // new objects are painted with the area
+    if (dirtyBox) {
+      if (blur) return false;
+      const q = dpr * v.k, b = dirtyBox;
+      const c = [Math.max(0, Math.floor(b[0] * q + v.x * dpr) - 1), Math.max(0, Math.floor(b[1] * q + v.y * dpr) - 1), Math.min(cw, Math.ceil(b[2] * q + v.x * dpr) + 1), Math.min(ch, Math.ceil(b[3] * q + v.y * dpr) + 1)];
+      if ((c[2] - c[0]) * (c[3] - c[1]) > cw * ch * 0.75) return false;
+      if (c[2] > c[0] && c[3] > c[1]) MB.renderScene(ctx, sc, { ...opt, clip: c });
+    }
+    if (appended.length) {
+      ctx.setTransform(dpr * v.k, 0, 0, dpr * v.k, dpr * v.x, dpr * v.y);
+      for (const o of appended) MB.drawObj(ctx, o);
+      ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1;
+    }
+    return true;
+  }
+  function flushRender() {
+    if (renderPart() || (wantZoom && !wantFull && !dirtyBox && !appended.length && stretchPicture())) { wantView = wantZoom = false; dirtyBox = null; appended = []; } else render();
+    liveQueued = false; drawLive(); // same frame: the selection frame never lags behind the objects
   }
   MB.onImageLoad = requestRender;
 
@@ -134,8 +252,12 @@
   function requestLive() {
     if (liveQueued) return;
     liveQueued = true;
-    requestAnimationFrame(() => { liveQueued = false; drawLive(); });
+    requestAnimationFrame(() => { if (!liveQueued) return; liveQueued = false; drawLive(); });
   }
+
+  // layer for the stroke being drawn (kept for the next stroke, given back when drawing stops)
+  let liveInk = null;
+  function freeLiveInk() { if (liveInk) { liveInk.free(); liveInk = null; } }
 
   function dashedBox(v, g, fill) {
     const x = Math.min(g.x1, g.x2) * v.k + v.x, y = Math.min(g.y1, g.y2) * v.k + v.y;
@@ -153,9 +275,14 @@
     let again = false;
 
     // in-progress object, in world space
+    if (G && G.layer) lctx.drawImage(G.layer.c, Math.round(G.layer.x + G.dx * dpr * v.k), Math.round(G.layer.y + G.dy * dpr * v.k));
     lctx.setTransform(dpr * v.k, 0, 0, dpr * v.k, dpr * v.x, dpr * v.y);
     if (G && G.type === 'stroke') {
-      MB.drawObj(lctx, { t: 'stroke', pts: G.pts, color: G.color, size: G.size, hl: G.hl, pr: G.pr, fx: G.fx, hue: G.hue });
+      if (G.fx) MB.drawObj(lctx, { t: 'stroke', pts: G.pts, color: G.color, size: G.size, hl: G.hl, pr: G.pr, fx: G.fx, hue: G.hue });
+      else {
+        if (!liveInk) liveInk = new MB.LiveStroke(live.width, live.height);
+        liveInk.draw(lctx, G);
+      }
     } else if (G && G.type === 'shape' && !['measure', 'blur', 'crop'].includes(G.kind)) {
       MB.drawObj(lctx, { t: G.kind, x1: G.x1, y1: G.y1, x2: G.x2, y2: G.y2, color: S.color, size: S.sizes.pen, fill: S.fill, fx: S.fx, hue: S.hue });
     }
@@ -384,8 +511,10 @@
     } catch { if (!S.boardId) S.boardId = newBoardId(); }
     refreshUI(); render();
   }
-  function serializeBoard(withScreen) {
-    const pages = S.pages.map((p) => ({ objects: p.objects, view: p.view, bg: p.bg }));
+  let savedPics = new Map(); // picture data -> its file name in the boards folder
+  function serializeBoard(withScreen, short) {
+    const slim = (objs) => (short && savedPics.size ? objs.map((o) => (o.t === 'image' && savedPics.has(o.src) ? { ...o, src: savedPics.get(o.src) } : o)) : objs);
+    const pages = S.pages.map((p) => ({ objects: slim(p.objects), view: p.view, bg: p.bg }));
     // "Save project" while the screen is active: keep the screen drawing as an extra last page
     if (withScreen) for (const sp of S.spages) if (sp.objects.length) pages.push({ objects: sp.objects, view: sp.view, bg: { color: '#ffffff', pattern: 'none' } });
     return JSON.stringify({ v: 1, page: S.page, pages });
@@ -418,12 +547,26 @@
     MB.renderScene(c.getContext('2d'), sc, { dpr: 1, view: { k, x: 160 - (b.x + b.w / 2) * k, y: 100 - (b.y + b.h / 2) * k } });
     return c.toDataURL('image/jpeg', 0.7);
   }
-  let saveFailedAt = 0;
+  let saveFailedAt = 0, lastSave = { id: '', name: '', json: '' };
   async function flushSave() {
     clearTimeout(saveTimer); saveTimer = 0;
     if (editing) commitText();
     if (!S.boardId) return;
-    await api.invoke('board-write', S.boardId, serializeBoard(), { name: S.boardName, thumb: boardThumb() });
+    const id = S.boardId, name = S.boardName;
+    let pics = S.pages.flatMap((p) => p.objects.filter((o) => o.t === 'image').map((o) => o.src));
+    let json = serializeBoard(false, true);
+    if (lastSave.id === id && lastSave.name === name && lastSave.json === json) return; // nothing changed since the last save
+    const meta = { name, thumb: boardThumb() };
+    let r = await api.invoke('board-write', id, json, meta);
+    if (r && r.missing) {
+      // a picture file is gone from the disk: send every picture again in full
+      savedPics = new Map();
+      pics = S.pages.flatMap((p) => p.objects.filter((o) => o.t === 'image').map((o) => o.src));
+      json = serializeBoard(false, true);
+      r = await api.invoke('board-write', id, json, { ...meta, full: true });
+    }
+    if (r && r.pics && r.pics.length === pics.length) savedPics = new Map(pics.map((src, i) => [src, r.pics[i]]).filter((e) => e[1] && e[0] !== e[1]));
+    lastSave = { id, name, json: json.length > 4e6 ? '' : json }; // pictures sent in full are not worth keeping twice
     saveFailedAt = 0;
   }
   // A failed background save stays "dirty": tell the user once, and keep retrying
@@ -524,7 +667,7 @@
   function addObjects(objs) {
     pushUndo();
     cur().objects.push(...objs);
-    requestRender();
+    requestAppend(objs);
   }
   function undo() {
     const sc = cur();
@@ -557,15 +700,55 @@
     addObjects(copies);
     S.sel = new Set(copies);
   }
-  // Ctrl+C / Ctrl+X copy the selected objects; a short marker on the system clipboard tells Ctrl+V that they are the latest copy
+  // Ctrl+C / Ctrl+X copy the selected objects. Other programs get them as text (when only texts are selected) or as a picture;
+  // Ctrl+V here compares the clipboard with what was put there, to tell whether these objects are still the latest copy.
   function copySelection(cut) {
     if (!S.sel.size) return false;
     S.clip = [...S.sel].map((o) => MB.transform(o, { dx: 0, dy: 0 }));
-    S.clipTag = 'mb-clip-' + Date.now();
     S.pasteN = 0;
-    api.invoke('copy-text', S.clipTag).catch(() => {});
+    const objs = cur().objects.filter((o) => S.sel.has(o)), mark = (S.clipMark = { busy: true });
+    (async () => {
+      if (objs.every((o) => o.t === 'text')) {
+        mark.text = objs.map((o) => o.text).join('\n');
+        await api.invoke('copy-text', mark.text);
+      } else {
+        const c = await selectionPicture(objs);
+        mark.w = c.width; mark.h = c.height; mark.px = pictureSample(c);
+        await api.invoke('copy-image', await canvasBytes(c));
+      }
+    })().catch(() => {}).finally(() => { mark.busy = false; });
     if (cut) deleteSelection();
     toast(cut ? 'Cut' : 'Copied', [], 900);
+    return true;
+  }
+  // the selected objects on a transparent background; one picture alone keeps its own full size
+  async function selectionPicture(objs) {
+    const c = document.createElement('canvas'), one = objs.length === 1 && objs[0].t === 'image' && !objs[0].rot ? objs[0] : null;
+    if (one) {
+      const im = new Image(); im.src = one.src; await im.decode();
+      c.width = im.naturalWidth; c.height = im.naturalHeight; c.getContext('2d').drawImage(im, 0, 0);
+      return c;
+    }
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    await awaitImages([{ objects: objs }]);
+    for (const o of objs) { const b = MB.paintBox(o, dpr); x0 = Math.min(x0, b[0]); y0 = Math.min(y0, b[1]); x1 = Math.max(x1, b[2]); y1 = Math.max(y1, b[3]); }
+    const q = Math.min(dpr, 6000 / Math.max(1, x1 - x0), 6000 / Math.max(1, y1 - y0));
+    c.width = Math.max(1, Math.ceil((x1 - x0) * q)); c.height = Math.max(1, Math.ceil((y1 - y0) * q));
+    MB.renderScene(c.getContext('2d'), { objects: objs, bg: null }, { dpr: q, view: { x: -x0, y: -y0, k: 1 } });
+    return c;
+  }
+  function pictureSample(src) {
+    const c = document.createElement('canvas'); c.width = c.height = 40;
+    const x = c.getContext('2d', { willReadFrequently: true }); x.imageSmoothingEnabled = false;
+    x.drawImage(src, 0, 0, 40, 40);
+    return x.getImageData(0, 0, 40, 40).data;
+  }
+  // is this the very picture that Ctrl+C made? (the clipboard may drop transparency, so only solid points count)
+  function sameAsCopied(im) {
+    const m = S.clipMark;
+    if (!m || !m.px || im.width !== m.w || im.height !== m.h) return false;
+    const a = m.px, b = pictureSample(im);
+    for (let i = 0; i < a.length; i += 4) if (a[i + 3] === 255 && Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]) > 24) return false;
     return true;
   }
   function pasteSelection() {
@@ -590,7 +773,17 @@
     const objs = cur().objects, i = objs.indexOf(o);
     if (i >= 0) objs[i] = n;
     S.sel = new Set([n]);
+    if (n.src && n.src !== o.src) trimPictureUndo(cur());
     requestRender();
+  }
+  // every picture effect makes a new full-size picture; undo keeps the last ones, up to about 150 MB
+  function trimPictureUndo(sc) {
+    const seen = new Set(sc.objects.map((o) => o.src));
+    let chars = 0;
+    for (let i = sc.undo.length - 1; i >= 0; i--) {
+      for (const o of sc.undo[i]) if (o.src && !seen.has(o.src)) { seen.add(o.src); chars += o.src.length; }
+      if (chars > 150e6 && i < sc.undo.length - 1) { sc.undo.splice(0, i + 1); return; }
+    }
   }
   // picking a colour or ink style while things are selected restyles them
   function restyleSelection() {
@@ -675,22 +868,24 @@
       if (idx < 0 || objs[idx] !== g.curr[i]) idx = objs.indexOf(g.curr[i]);
       if (idx >= 0) { objs[idx] = next[i]; if (g.idxs) g.idxs[i] = idx; }
     }
+    if (g.layer) requestLive(); else { requestDirty(paintBoxes(g.curr)); requestDirty(paintBoxes(next)); }
     g.curr = next; S.sel = new Set(next);
   }
   const eraserRadius = () => 9 + S.sizes.pen * 1.6;
   function eraseAt(g, x, y) {
     const sc = cur(), r = eraserRadius() / sc.view.k;
     let out = null;
+    const gone = [];
     for (let i = 0; i < sc.objects.length; i++) {
       const o = sc.objects[i];
       let rep = null;
       if (o.t === 'stroke') rep = MB.eraseStroke(o, x, y, r);
       else if (o.t !== 'image' && MB.hit(o, x, y, r)) rep = []; // images are only removed via Select + Delete
-      if (rep) { if (!out) out = sc.objects.slice(0, i); out.push(...rep); } else if (out) out.push(o);
+      if (rep) { if (!out) out = sc.objects.slice(0, i); out.push(...rep); gone.push(o); } else if (out) out.push(o);
     }
     if (out) {
       if (!g.dirty) { pushUndo(); g.dirty = true; }
-      sc.objects = out; requestRender();
+      sc.objects = out; requestDirty(paintBoxes(gone));
     }
   }
 
@@ -700,11 +895,13 @@
     if (fadeIv) return;
     fadeIv = setInterval(() => {
       const sc = S.screen, now = Date.now();
-      let redraw = false, dead = false, anyFade = false;
+      let dead = false, anyFade = false;
+      const boxes = [], q = dpr * sc.view.k;
       for (const o of sc.objects) {
         if (!o.fadeAt) continue;
         anyFade = true;
-        if (now >= o.fadeAt) dead = true; else if (o.fadeAt - now < 760) redraw = true;
+        if (now >= o.fadeAt) dead = true; else if (o.fadeAt - now >= 760) continue;
+        boxes.push(MB.paintBox(o, q));
       }
       if (dead) {
         const alive = (arr) => arr.filter((o) => !(o.fadeAt && now >= o.fadeAt));
@@ -723,10 +920,9 @@
         sc.undo = prune(sc.undo);
         sc.redo = prune(sc.redo);
         anyFade = sc.objects.some((o) => !!o.fadeAt);
-        redraw = true;
       }
       if (!anyFade) { clearInterval(fadeIv); fadeIv = null; }
-      if (redraw && S.surface === 'screen') requestRender();
+      if (boxes.length && S.surface === 'screen') requestDirty(boxes);
     }, 60);
   }
   const fadeStamp = () => {
@@ -861,14 +1057,15 @@
     document.body.appendChild(d);
     editing = { el: d, x, y, fs, color, note: noteCol, nw, existing };
     d.addEventListener('blur', () => setTimeout(() => { if (editing && editing.el === d) commitText(); }, 0));
+    d.addEventListener('wheel', (e) => { if (e.ctrlKey) { e.preventDefault(); e.stopPropagation(); textSize(e.deltaY < 0 ? 1 : -1); } }, { passive: false });
     d.focus();
     if (existing) { document.getSelection().selectAllChildren(d); requestRender(); }
   }
   function textSize(dir) {
-    if (!editing || editing.note) return;
+    if (!editing) return;
     editing.fs = clamp(Math.round(editing.fs * (dir > 0 ? 1.15 : 1 / 1.15)), 8, 400);
     editing.el.style.fontSize = editing.fs * cur().view.k + 'px';
-    S.sizes.text = clamp(Math.round((editing.fs - 10) / 2), 1, 60); // remember it for the next text
+    if (!editing.note) S.sizes.text = clamp(Math.round((editing.fs - 10) / 2), 1, 40); // remember it for the next text
   }
   function textColor(c) {
     if (!editing) return;
@@ -931,6 +1128,7 @@
     if (e.pointerType === 'touch' && viewEnabled() && !S.touchDraw) {
       if (!touchHinted) { touchHinted = true; toast('One finger moves the view and two fingers zoom. Menu → "Draw with a finger" lets a finger draw.', [], 5000); }
       touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      dropMoveLayer();
       G = null;
       return;
     }
@@ -1040,6 +1238,7 @@
     live.style.cursor = h ? (h.rot ? 'grab' : resizeCursor(h)) : topHit(x, y) || inFrame(x, y) ? 'move' : 'default';
   }
 
+  const snapPx = (n) => Math.round(n * dpr) / dpr;
   function onMove(e) {
     S.mouse.x = e.clientX; S.mouse.y = e.clientY;
     if (touches.has(e.pointerId)) { touchMove(e); return; }
@@ -1087,8 +1286,8 @@
         if (Math.hypot(sx - G.sx, sy - G.sy) > 4) G.moved = true;
         if (viewEnabled() && G.moved) {
           const v = cur().view;
-          v.x = G.vx + sx - G.sx; v.y = G.vy + sy - G.sy;
-          clampView(); requestRender(); refreshZoomLabel();
+          v.x = snapPx(G.vx + sx - G.sx); v.y = snapPx(G.vy + sy - G.sy);
+          clampView(); requestView(); refreshZoomLabel();
         }
         break;
       }
@@ -1096,9 +1295,9 @@
       case 'move': {
         const dx = x - G.x0, dy = y - G.y0;
         if (!G.dirty && Math.hypot(dx, dy) * cur().view.k < 3) break;
-        if (!G.dirty) { pushUndo(); G.dirty = true; }
+        if (!G.dirty) { pushUndo(); G.dirty = true; startMoveLayer(G); }
+        G.dx = dx; G.dy = dy;
         replaceObjs(G, G.orig.map((o) => MB.transform(o, { dx, dy })));
-        requestRender();
         break;
       }
       case 'scale': {
@@ -1118,7 +1317,6 @@
         replaceObjs(G, G.orig.map((o) => MB.transform(o, { type: 'scale', ax: axw, ay: ayw, ang: f.ang, sx: kx, sy: ky })));
         const ncx = -G.ax * kx, ncy = -G.ay * ky;
         G.frame = { cx: axw + ncx * c - ncy * s, cy: ayw + ncx * s + ncy * c, w: f.w * kx, h: f.h * ky, ang: f.ang };
-        requestRender();
         break;
       }
       case 'rotate': {
@@ -1128,7 +1326,6 @@
         if (!G.dirty) { pushUndo(); G.dirty = true; }
         replaceObjs(G, G.orig.map((o) => MB.transform(o, { type: 'rot', cx: f.cx, cy: f.cy, d })));
         G.frame = { ...f, ang: f.ang + d };
-        requestRender();
         break;
       }
       case 'marquee': G.x2 = x; G.y2 = y; break;
@@ -1141,6 +1338,7 @@
     if (touches.has(e.pointerId)) { touches.delete(e.pointerId); return; }
     if (!G || G.id !== e.pointerId) return;
     const g = G;
+    dropMoveLayer();
     G = null;
     const v = cur().view;
     switch (g.type) {
@@ -1203,7 +1401,11 @@
     const t = touches.get(e.pointerId);
     const v = cur().view;
     if (touches.size === 1) {
-      v.x += e.clientX - t.x; v.y += e.clientY - t.y;
+      const x0 = v.x, y0 = v.y;
+      v.x = snapPx(v.x + e.clientX - t.x); v.y = snapPx(v.y + e.clientY - t.y);
+      t.x += v.x - x0; t.y += v.y - y0; // what rounding left over goes into the next move
+      clampView(); requestView();
+      return;
     } else if (touches.size === 2) {
       let other = null;
       for (const [id, p] of touches) if (id !== e.pointerId) other = p;
@@ -1213,7 +1415,7 @@
       if (d0 > 8) zoomAt(cx1, cy1, d1 / d0);
     }
     t.x = e.clientX; t.y = e.clientY;
-    clampView(); requestRender(); refreshZoomLabel();
+    clampView(); requestZoom(); refreshZoomLabel();
   }
 
   function clampView() {
@@ -1227,7 +1429,7 @@
     const v = cur().view;
     const k2 = clamp(v.k * f, S.zoom ? 1 : 0.02, S.zoom ? 16 : 64);
     v.x = sx - (sx - v.x) * (k2 / v.k); v.y = sy - (sy - v.y) * (k2 / v.k); v.k = k2;
-    clampView(); requestRender(); refreshZoomLabel();
+    clampView(); requestZoom(); refreshZoomLabel();
     if (S.surface === 'board') scheduleSave();
   }
   function changeSize(d) {
@@ -1239,6 +1441,7 @@
   function onWheel(e) {
     e.preventDefault();
     const up = e.deltaY < 0;
+    if (editing && e.ctrlKey) { textSize(up ? 1 : -1); return; }
     if (S.ruler.on && rulerHit(e.clientX, e.clientY)) {
       const stepDeg = e.shiftKey ? 15 : e.altKey ? 1 : 5;
       const deg = Math.round((S.ruler.a * 180) / Math.PI / stepDeg) * stepDeg + (up ? -stepDeg : stepDeg);
@@ -1295,7 +1498,7 @@
     if (editing) commitText();
     S.mode = mode;
     if (mode === 'draw') S.inkHidden = false;
-    if (mode === 'cursor') { S.sel.clear(); closeFlyouts(); }
+    if (mode === 'cursor') { S.sel.clear(); closeFlyouts(); freeLiveInk(); }
     refreshUI(); requestLive();
   }
   function setTool(tool) {
@@ -1434,6 +1637,7 @@
     if (editing) commitText();
     const prev = S.zoom.prevMode;
     S.zoom = null; G = null;
+    if (S.screen.bg && S.screen.bg.image && S.screen.bg.image.close) S.screen.bg.image.close(); // a full-screen picture: give the memory back now
     S.screen.bg = null; S.screen.view = { x: 0, y: 0, k: 1 };
     // blur objects only make sense on the frozen image
     S.screen.objects = S.screen.objects.filter((o) => o.t !== 'blur');
@@ -1454,14 +1658,22 @@
     c.fill(p); c.shadowColor = 'transparent'; c.stroke(p);
     c.restore();
   }
+  // the screen arrives as raw pixels (blue first); packing and unpacking a PNG took longer than the capture itself
+  function shotBitmap(shot) {
+    if (shot.png) return createImageBitmap(new Blob([shot.png], { type: 'image/png' }));
+    const px = new Uint32Array(shot.data.buffer, shot.data.byteOffset, shot.w * shot.h);
+    const img = new ImageData(shot.w, shot.h), out = new Uint32Array(img.data.buffer);
+    for (let i = 0; i < px.length; i++) { const p = px[i]; out[i] = 0xff000000 | ((p & 0xff) << 16) | (p & 0xff00) | ((p >>> 16) & 0xff); }
+    return createImageBitmap(img);
+  }
   async function grab(clean, withPointer, whole) {
     const cls = clean ? 'hide-all' : 'hide-ui';
     document.body.classList.add(cls);
     try {
       const pos = withPointer && !whole && S.cfg.capture.cursor ? await api.invoke('cursor-pos') : null;
       await frames(); await sleep(90);
-      const buf = await api.invoke('capture-screen', !!whole);
-      const bmp = await createImageBitmap(new Blob([buf], { type: 'image/png' }));
+      const shot = await api.invoke('capture-screen', !!whole);
+      const bmp = await shotBitmap(shot);
       if (!pos) return bmp;
       const c = bmpToCanvas(bmp);
       drawPointer(c.getContext('2d'), (pos.x * c.width) / W, (pos.y * c.height) / H, c.width / W);
@@ -1474,12 +1686,18 @@
     const c = document.createElement('canvas');
     c.width = bmp.width; c.height = bmp.height;
     c.getContext('2d').drawImage(bmp, 0, 0);
+    if (bmp.close) bmp.close(); // every caller hands the bitmap over
     return c;
   }
   async function canvasBytes(c) {
     const blob = await new Promise((r) => c.toBlob(r, 'image/png'));
     return new Uint8Array(await blob.arrayBuffer());
   }
+  // a finished capture never changes: the clipboard, the history, the editor and the file share one encoding
+  const captureBlobs = new WeakMap();
+  const captureBlob = (c) => { let p = captureBlobs.get(c); if (!p) captureBlobs.set(c, (p = new Promise((r) => c.toBlob(r, 'image/png')))); return p; };
+  const captureBytes = async (c) => new Uint8Array(await (await captureBlob(c)).arrayBuffer());
+  const captureUrl = async (c) => { const b = await captureBlob(c); return new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.onerror = () => rej(fr.error); fr.readAsDataURL(b); }); };
   async function withDialog(fn) {
     S.dialog++; applyInteractivity();
     try { return await fn(); } finally { S.dialog--; applyInteractivity(); }
@@ -1506,7 +1724,7 @@
     await ensureBoardLoaded();
     const w = c.width / dpr, h = c.height / dpr;
     const p = newScene({ color: '#ffffff', pattern: 'none' });
-    p.objects.push({ t: 'image', x: 0, y: 0, w, h, src: c.toDataURL('image/png') });
+    p.objects.push({ t: 'image', x: 0, y: 0, w, h, src: await captureUrl(c) });
     const topMargin = 84;
     const k = Math.min(1, (W - 180) / w, (H - topMargin - 90) / h);
     p.view = { k, x: (W - w * k) / 2, y: topMargin + (H - topMargin - 70 - h * k) / 2 };
@@ -1521,6 +1739,8 @@
     const p = S.editorPage;
     S.editor = false; S.editorPage = null;
     if (p && !keep) {
+      // Esc must never silently throw away what was drawn on the picture
+      if (p.objects.length > 1) toast('Editor closed without saving', [{ label: 'Reopen', fn: async () => { await ensureBoardLoaded(); if (S.zoom) exitZoom(); S.editor = true; S.editorPage = p; addPage(p); refreshUI(); } }], 9000);
       const i = S.pages.indexOf(p);
       if (i >= 0 && S.pages.length > 1) {
         S.pages.splice(i, 1);
@@ -1535,7 +1755,12 @@
     const cap = S.cfg.capture, out = cap.output;
     if (MB.f && MB.f.recordCaptureHistory) MB.f.recordCaptureHistory(c);
     if (cap.sound && MB.x) MB.x.click();
-    if (cap.alwaysCopy || out === 'clipboard' || out === 'ask') await api.invoke('copy-image', await canvasBytes(c));
+    if (cap.alwaysCopy || out === 'clipboard' || out === 'ask') {
+      // the editor opens at once; the copy finishes in the background
+      const copying = captureBytes(c).then((b) => api.invoke('copy-image', b));
+      if (out === 'editor') copying.catch((err) => toast('Capture output failed: ' + (err.message || err)));
+      else await copying;
+    }
     const size = `${c.width} × ${c.height}`;
     const show = (file) => [{ label: 'Show in folder', fn: () => api.invoke('show-item', file) }];
     let saved = null;
@@ -1648,7 +1873,9 @@
   async function exportCanvas() {
     if (editing) commitText();
     if (S.surface === 'board') await awaitImages([cur()]);
-    return S.surface === 'screen' ? bmpToCanvas(await grab(false)) : sceneCanvas(cur());
+    if (S.surface === 'screen') return bmpToCanvas(await grab(false));
+    await awaitImages([cur()]); // pictures outside the visible area are only loaded when needed
+    return sceneCanvas(cur());
   }
   async function saveImage() { saveCanvas(await exportCanvas()); }
   async function copyImage() {
@@ -1710,14 +1937,19 @@
   const snipEl = $('#snip'), snipCanvas = $('#snipCanvas'), snipCtx = snipCanvas.getContext('2d');
   const SNIP_SHAPES = [['rect', 'Rectangle'], ['ellipse', 'Ellipse'], ['free', 'Freehand'], ['fixed', 'Fixed size']];
   const snipBar = el('div', 'snipbar');
+  function setSnipShape(id) {
+    S.snipShape = id;
+    try { localStorage.setItem('snipShape', id); } catch { /* optional */ }
+    refreshSnipBar(); drawSnip();
+  }
   function buildSnipBar() {
     for (const [id, label] of SNIP_SHAPES) {
       const b = el('button', '', label);
       b.dataset.shape = id;
-      b.onclick = () => { S.snipShape = id; try { localStorage.setItem('snipShape', id); } catch { /* optional */ } refreshSnipBar(); drawSnip(); };
+      b.onclick = () => setSnipShape(id);
       snipBar.appendChild(b);
     }
-    snipBar.appendChild(el('span', '', 'Esc to cancel'));
+    snipBar.appendChild(el('span', '', 'Arrows + Enter: exact selection  ·  Esc to cancel'));
     snipBar.addEventListener('pointerdown', (e) => e.stopPropagation());
     snipEl.appendChild(snipBar);
     try { const s = localStorage.getItem('snipShape'); if (SNIP_SHAPES.some((x) => x[0] === s)) S.snipShape = s; } catch { /* optional */ }
@@ -1743,6 +1975,7 @@
   }
   function closeSnip() {
     S.snip = null; snipEl.hidden = true;
+    snipCanvas.width = snipCanvas.height = 0;
     applyInteractivity();
   }
   function snipPixel(sn, x, y) {
@@ -1836,6 +2069,13 @@
     c.fillStyle = 'rgba(255,255,255,.6)';
     c.fillText(`${p.px}, ${p.py}`, lx + 35, ly + box + 30);
   }
+  function pickColour() {
+    const p = snipPixel(S.snip, S.snip.x, S.snip.y);
+    closeSnip();
+    api.invoke('copy-text', p.hex.toUpperCase());
+    setColor(p.hex);
+    toast(`${p.hex.toUpperCase()}  ·  rgb(${p.rgb})  — copied, and set as pen colour`, [{ label: 'All codes…', fn: () => MB.x.showPalette(p.hex) }], 7000, p.hex);
+  }
   function finishSnip() {
     const sn = S.snip, sel = snipSelection(sn);
     if (!sel || sel.w < 4 || sel.h < 4) { sn.drag = null; sn.pts = null; drawSnip(); return; }
@@ -1872,11 +2112,7 @@
     if (e.button !== 0) { closeSnip(); return; }
     sn.x = e.clientX; sn.y = e.clientY;
     if (sn.kind === 'color') {
-      const p = snipPixel(sn, sn.x, sn.y);
-      closeSnip();
-      api.invoke('copy-text', p.hex.toUpperCase());
-      setColor(p.hex);
-      toast(`${p.hex.toUpperCase()}  ·  rgb(${p.rgb})  — copied, and set as pen colour`, [{ label: 'All codes…', fn: () => MB.x.showPalette(p.hex) }], 7000, p.hex);
+      pickColour();
       return;
     }
     if (S.snipShape === 'fixed') { finishSnip(); return; }
@@ -1962,6 +2198,17 @@
       S.timer.pausedLeft = null;
       timerEl.classList.remove('paused');
     }
+    tickTimer();
+  }
+  // typing a number sets the minutes: 5, or 1 and 5 for fifteen
+  function typeTimer(digit) {
+    const t = S.timer, now = Date.now();
+    t.typed = now - (t.typedAt || 0) < 1500 ? (t.typed + digit).slice(-3) : digit;
+    t.typedAt = now;
+    const ms = Number(t.typed) * 60000;
+    if (!ms) return;
+    if (t.pausedLeft !== null) t.pausedLeft = ms; else t.end = now + ms;
+    t.chimed = false;
     tickTimer();
   }
   function adjustTimer(deltaMs) {
@@ -2230,10 +2477,34 @@
     return b;
   }
   const flySep = (p) => p.appendChild(el('div', 'fly-sep'));
+  const flyCol = (p) => { p.classList.add('cols'); return p.appendChild(el('div', 'fly-col')); };
+  // arrows, Home / End and Enter work inside an open menu; returns false when the key is not for the menu
+  function menuKey(e) {
+    const fly = flyouts.find((x) => !x.el.hidden);
+    if (!fly || e.ctrlKey || e.altKey || (e.target && e.target.tagName === 'INPUT')) return false;
+    const rows = [...fly.el.querySelectorAll('.row')];
+    if (!rows.length || !['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'Enter', ' '].includes(e.key)) return false;
+    const at = rows.indexOf(document.activeElement);
+    if (e.key === 'Enter' || e.key === ' ') {
+      if (at < 0) return false;
+      rows[at].click();
+      if (!fly.el.hidden) { const again = fly.el.querySelectorAll('.row')[at]; if (again) again.focus(); } // a check mark keeps the menu open
+      return true;
+    }
+    let to = e.key === 'Home' ? 0 : e.key === 'End' ? rows.length - 1 : e.key === 'ArrowDown' ? (at + 1) % rows.length : at <= 0 ? rows.length - 1 : at - 1;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      // the nearest row of the other column
+      const from = rows[Math.max(0, at)], y = from.offsetTop, other = rows.filter((r) => r.parentElement !== from.parentElement);
+      if (!other.length) return false;
+      to = rows.indexOf(other.reduce((a, b) => (Math.abs(b.offsetTop - y) < Math.abs(a.offsetTop - y) ? b : a)));
+    }
+    rows[to].focus();
+    return true;
+  }
   const flyLabel = (p, t) => p.appendChild(el('div', 'fly-label', t));
 
   let HK = { hotkeys: {}, failed: [] };
-  const hk = (n) => HK.hotkeys[n] || '';
+  const hk = (n) => String(HK.hotkeys[n] || '').replace(/^Alt\+Shift\+/, 'Shift+Alt+'); // one spelling everywhere
   const BLUR_HINT = 'Blur works on a frozen picture — use Zoom, the whiteboard, or edit a capture';
 
   function buildToolbar() {
@@ -2313,7 +2584,10 @@
       const g = el('div', 'swatches');
       for (const c of COLORS) {
         const s = el('button', 'sw' + (c === S.color ? ' active' : ''));
-        s.style.background = c; s.title = c;
+        s.style.background = c;
+        const key = KEY_COLOR_LIST.find((x) => x[1] === c); // show which number key picks it
+        s.title = key ? key[2] : c;
+        if (key) { s.textContent = key[0]; s.style.color = ['#ffffff', '#ffd60a', '#32d7e0'].includes(c) ? '#000' : '#fff'; }
         s.onclick = () => { setColor(c); g.querySelectorAll('.sw').forEach((x) => x.classList.toggle('active', x === s)); upd(); };
         g.appendChild(s);
       }
@@ -2356,7 +2630,9 @@
     tbBtn('board', 'board', 'Whiteboard on / off', () => toggleBoard());
 
     const cap = tbBtn('capture', 'camera', 'Capture, zoom, record', () => openFlyout(capFly));
-    const capFly = makeFlyout(cap, (f) => {
+    const capFly = makeFlyout(cap, (fly) => {
+      let f = flyCol(fly);
+      flyLabel(f, 'Screenshots');
       row(f, 'region', 'Capture region / shape', hk('snip'), () => startSnip('region'));
       row(f, 'save', 'Capture region to a file', hk('snipSave'), () => startSnip('region', 'save'));
       row(f, 'monitor', 'Capture full screen', hk('captureFull'), captureFull);
@@ -2365,53 +2641,58 @@
       row(f, 'control', 'Capture a window control…', hk('captureControl'), () => MB.f.captureControl());
       row(f, 'scroll', 'Scrolling capture…', hk('captureScroll'), () => startSnip('region', 'scroll', 'rect'));
       row(f, 'pin', 'Capture & pin on screen', hk('capturePin'), () => startSnip('region', 'pin'));
-      row(f, 'boards', 'Recent captures…', hk('captureHistory'), () => MB.f.showCaptureHistory());
-      row(f, 'window', 'Pin / unpin active window', hk('pinWindow'), togglePinWindow);
-      row(f, 'repeat', 'Repeat last capture', '', captureRepeat);
       row(f, 'ocr', 'Read text from the screen (OCR)', '', () => startSnip('region', 'ocr', 'rect'));
-      flySep(f);
+      row(f, 'repeat', 'Repeat last capture', '', captureRepeat);
+      row(f, 'boards', 'Recent captures…', hk('captureHistory'), () => MB.f.showCaptureHistory());
+      flyLabel(f, 'Colours & magnifier');
       row(f, 'pipette', 'Colour picker', hk('colorPicker'), () => startSnip('color'));
       row(f, 'palette', 'Colour palette & codes', hk('colorPalette'), () => MB.x.showPalette(S.color));
       row(f, 'mag', 'Magnifier', hk('magnifier') || 'Z', () => MB.x.toggleMagnifier());
-      flySep(f);
+      f = flyCol(fly);
+      flyLabel(f, 'Zoom');
       row(f, 'zoom', S.zoom ? 'Exit zoom' : 'Zoom the screen', hk('zoom'), startZoom);
       row(f, 'zoom', 'Live zoom (screen keeps moving)', hk('liveZoom'), () => MB.x.toggleLiveZoom());
+      flyLabel(f, 'Screen recording');
       row(f, 'record', S.rec ? 'Stop recording' : 'Record the screen', hk('record'), toggleRecord);
       if (!S.rec) row(f, 'region', 'Record a region…', hk('recordRegion'), () => startSnip('region', 'record', 'rect'));
       if (S.rec) row(f, 'pause', S.rec.pausedAt ? 'Resume recording' : 'Pause recording', '', togglePause);
       else row(f, 'mic', 'Record microphone', '', () => { S.mic = !S.mic; }, { check: S.mic, keep: () => capFly });
       row(f, 'webcam', 'Webcam bubble', hk('webcam'), () => MB.f.toggleWebcam());
+      flyLabel(f, 'Presenting');
       row(f, 'timer', 'Break timer', hk('timer'), toggleTimer);
-      flySep(f);
+      row(f, 'pin', 'Pin / unpin active window', hk('pinWindow'), togglePinWindow);
       row(f, 'keys', 'DemoType — type prepared text', hk('demoType'), () => MB.f.demoType());
       row(f, 'keys', 'DemoType text…', '', () => MB.f.demoTypeEdit());
       row(f, 'mirror', 'DemoMirror — show on another screen', hk('mirror'), () => MB.f.mirror());
     });
 
     const menu = tbBtn('menu', 'menu', 'Menu', () => openFlyout(menuFly));
-    const menuFly = makeFlyout(menu, (f) => {
-      row(f, 'pen', 'Draw with a finger (instead of moving the view)', '', () => { S.touchDraw = !S.touchDraw; toast(S.touchDraw ? 'A finger now draws' : 'A finger now moves the view'); }, { active: !!S.touchDraw });
+    const menuFly = makeFlyout(menu, (fly) => {
+      let f = flyCol(fly);
+      flyLabel(f, 'This page');
       row(f, 'save', 'Save image…', 'Ctrl+S', saveImage);
-      row(f, 'copy', 'Copy image', 'Ctrl+C', copyImage);
-      row(f, 'share', 'Open in another program', '', openWith);
+      row(f, 'copy', 'Copy image', 'Ctrl+Shift+C', copyImage);
       row(f, 'print', 'Print…', 'Ctrl+P', () => printImage(false));
-      row(f, 'print', 'Print all pages…', 'Ctrl+Shift+P', () => printImage(true));
-      flySep(f);
-      row(f, 'plus', 'New page', 'Ctrl+N', newPage);
       row(f, 'pdf', 'This page as PDF…', '', () => exportPdf(true));
-      row(f, 'pdf', 'All pages as one PDF…', 'Ctrl+Shift+E', () => exportPdf(false));
       row(f, 'pdf', 'This page as SVG…', '', exportSvg);
+      row(f, 'share', 'Open in another program', '', openWith);
+      flyLabel(f, 'All pages');
+      row(f, 'plus', 'New page', 'Ctrl+N', newPage);
       row(f, 'save', 'All pages as pictures…', 'Ctrl+Shift+S', saveAllImages);
+      row(f, 'pdf', 'All pages as one PDF…', 'Ctrl+Shift+E', () => exportPdf(false));
+      row(f, 'print', 'Print all pages…', 'Ctrl+Shift+P', () => printImage(true));
       row(f, 'trash', 'Delete all pages', '', deleteAllPages);
-      flySep(f);
+      f = flyCol(fly);
+      flyLabel(f, 'Whiteboards');
       row(f, 'boards', 'All whiteboards…', '', showGallery);
       row(f, 'folder', 'Open project…', '', openBoardFile);
       row(f, 'save', 'Save project…', 'Ctrl+Alt+S', saveBoardFile);
-      flySep(f);
-      row(f, 'screens', 'Choose screen…', hk('screens'), () => MB.x.showScreens());
-      row(f, 'gear', 'Reset toolbar position', '', () => { S.cfg.general.toolbar.dock = 'float'; S.cfg.general.toolbar.mini = false; saveCfg(); applyToolbarLayout(); placeToolbar(14, 90); });
+      flyLabel(f, 'MultiBoard');
       row(f, 'gear', 'Settings…', hk('settings') || 'F10', () => MB.x.showSettings());
       row(f, 'help', 'Shortcuts & help', 'F1', showHelp);
+      row(f, 'screens', 'Choose screen…', hk('screens'), () => MB.x.showScreens());
+      row(f, 'pen', 'Draw with a finger (instead of moving the view)', '', () => { S.touchDraw = !S.touchDraw; }, { check: !!S.touchDraw, keep: () => menuFly });
+      row(f, 'repeat', 'Reset toolbar position', '', () => { S.cfg.general.toolbar.dock = 'float'; S.cfg.general.toolbar.mini = false; saveCfg(); applyToolbarLayout(); placeToolbar(14, 90); });
       row(f, 'hide', 'Hide MultiBoard', hk('toggleVisible'), () => api.invoke('hide'));
       row(f, 'power', 'Quit', '', () => api.invoke('quit'));
     });
@@ -2539,8 +2820,8 @@
     const withImg = (fn) => () => { const o = editorImg(); if (o) fn(o); };
     mk('', 'save', 'Save', saveImage);
     mk('', 'copy', 'Copy', copyImage);
-    mk('', 'pin', 'Pin', () => { const c = sceneCanvas(cur()); MB.f.pinCanvas(c); });
-    mk('', 'ocr', 'OCR', () => MB.x.ocr(sceneCanvas(cur())));
+    mk('', 'pin', 'Pin', async () => MB.f.pinCanvas(await exportCanvas()));
+    mk('', 'ocr', 'OCR', async () => MB.x.ocr(await exportCanvas()));
     mk('', 'print', 'Print', () => printImage(false));
     sep();
     mk('', 'crop', 'Crop', withImg((o) => startCrop(o)));
@@ -2622,11 +2903,11 @@
       toast(bg.alpha === 1 ? 'Solid board' : `See-through board: ${Math.round((1 - bg.alpha) * 100)}% of the live screen shows`, [], 1800);
     }, 'bo');
     psep('bo');
-    mk('prev', icon('prev'), 'Previous page (PgUp)', () => pageStep(-1));
-    PB.label = pagebar.appendChild(el('div', 'pb-label'));
-    mk('next', icon('next'), 'Next page (PgDn)', () => pageStep(1));
-    mk('add', icon('plus'), 'New page (Ctrl+N)', () => newPage());
-    mk('del', icon('trash'), 'Delete this page (Ctrl+W)', removePage);
+    mk('prev', icon('prev'), 'Previous page (PgUp)', () => pageStep(-1), 'mp');
+    PB.label = pagebar.appendChild(el('div', 'pb-label mp'));
+    mk('next', icon('next'), 'Next page (PgDn)', () => pageStep(1), 'mp');
+    mk('add', icon('plus') + '<span class="addtxt">New page</span>', 'New page (Ctrl+N)', () => newPage());
+    mk('del', icon('trash'), 'Delete this page (Ctrl+W)', removePage, 'mp');
     psep('bo');
     mk('zout', icon('minus'), 'Zoom out (Ctrl −)', () => zoomAt(W / 2, H / 2, 1 / 1.25), 'bo');
     mk('zoom', '100%', 'Zoom — click to reset to 100% (Ctrl 0)', () => zoomAt(W / 2, H / 2, 1 / cur().view.k), 'bo');
@@ -2666,9 +2947,10 @@
     sw.style.boxShadow = S.fx === 'glow' || S.fx === 'neon' ? `0 0 9px 2px ${S.fx === 'neon' ? '#ff5ad2' : S.color}` : '';
     refreshRec();
 
-    // the page bar shows for the whiteboard, and for the on-screen drawing once it has more than one page
+    // the page bar shows on the whiteboard and while drawing on the screen; there, a single page only needs "New page"
     pagebar.hidden = !(S.surface === 'board' || (S.mode === 'draw' && !S.zoom));
     pagebar.classList.toggle('screenpages', S.surface !== 'board');
+    pagebar.classList.toggle('single', S.surface !== 'board' && S.spages.length < 2);
     if (PB.label && S.surface !== 'board') PB.label.textContent = `${S.spage + 1} / ${S.spages.length}`;
     if (editorbar) {
       editorbar.hidden = !(S.surface === 'board' && S.editor);
@@ -2785,6 +3067,8 @@
     line('Capture a region', hk('snip') + '  ·  ' + hk('captureRegion')); line('Capture the full screen', hk('captureFull'));
     line('Capture the active window', hk('captureActive')); line('Capture a window control', hk('captureControl'));
     line('Scrolling capture', hk('captureScroll')); line('Fixed region · Freehand', hk('captureFixed') + '  ·  ' + hk('captureFreehand'));
+    line('While selecting: move by one point · start / finish', '← ↑ ↓ →  ·  Enter');
+    line('While selecting: rectangle, ellipse, freehand, fixed', 'R · O · P · F');
     line('Pin window · DemoType', hk('pinWindow') + '  ·  ' + hk('demoType'));
     sec('Tools (one key, inside a mode)');
     line('Pen · Highlighter · Eraser', 'P · H · E'); line('Line · Arrow · Rectangle · Ellipse', 'L · A · R · O');
@@ -2792,9 +3076,9 @@
     line('Clear the page · Blur', 'X · Shift+X'); line('Measure · Paint bucket · Protractor', 'M · F · G');
     line('Ruler · Hide ink · Magnifier', 'U · I · Z'); line('Hand (move around)', 'Space+drag  or  right-drag');
     line('Capture a region', 'S'); line('Back to the mouse cursor', 'C  or  Esc');
-    line('Colours: black blue red green yellow orange pink white', '1 2 3 4 5 6 7 8'); line('Menu of colours and tools', 'Right-click');
+    line('Colours: black blue red green yellow orange pink purple turquoise white', '1 2 3 4 5 6 7 8 9 0'); line('Menu of colours and tools', 'Right-click  or  the Menu key');
     line('Thicker / thinner', 'Ctrl+wheel  or  [ ]');
-    line('Bigger / smaller text · text colour while typing', 'Ctrl + / Ctrl −  ·  Ctrl+1…8');
+    line('Bigger / smaller text · text colour while typing', 'Ctrl + / Ctrl − / Ctrl+wheel  ·  Ctrl+1…0');
     sec('Select tool');
     line('Move', 'Drag the object'); line('Drag a copy', 'Ctrl+drag'); line('Resize', 'Drag a square (Shift on a corner = stretch)');
     line('Rotate', 'Drag the round knob (Shift = 15° steps)'); line('Edit a text or note', 'Double-click it');
@@ -2812,7 +3096,8 @@
     sec('Whiteboard & zoom');
     line('Zoom in / out', 'Wheel, pinch, Ctrl + / −'); line('Reset the view', 'Ctrl+0');
     line('Rotate the ruler', 'Wheel over it (Shift = 15°)');
-    const p = el('p', '', 'Pen tablets: pressure comes through Windows Ink — keep “Use Windows Ink” ticked in Wacom Tablet Properties. The eraser end of the pen erases automatically. Global shortcuts can be changed in the settings file (tray icon → Open settings file), then restart.');
+    line('Break timer: set the minutes', 'Type a number');
+    const p = el('p', '', 'Pen tablets: pressure comes through Windows Ink — keep “Use Windows Ink” ticked in Wacom Tablet Properties. The eraser end of the pen erases automatically. Every shortcut that works anywhere in Windows can be changed in Settings → Hotkeys (F10).');
     d.appendChild(p);
     if (HK.failed.length) {
       const w = el('p', '', 'These shortcuts are taken by another program and are not active: ' + HK.failed.join(', '));
@@ -2863,11 +3148,18 @@
   }
   document.addEventListener('paste', (e) => {
     if (editing || overlayActive()) return;
-    if (S.clip && e.clipboardData && e.clipboardData.getData('text/plain') === S.clipTag && pasteSelection()) { e.preventDefault(); return; }
     const items = [...(e.clipboardData ? e.clipboardData.items : [])];
     const img = items.find((i) => i.type.startsWith('image/'));
-    if (img) { readImageFile(img.getAsFile()); e.preventDefault(); return; }
     const text = e.clipboardData && e.clipboardData.getData('text/plain');
+    const mk = S.clip && S.clipMark;
+    if (mk && (mk.busy || (mk.text !== undefined && !img && text && text.replace(/\r/g, '') === mk.text)) && pasteSelection()) { e.preventDefault(); return; }
+    if (img) {
+      const file = img.getAsFile();
+      e.preventDefault();
+      if (!mk || !mk.px) { readImageFile(file); return; }
+      createImageBitmap(file).then((bmp) => { const same = sameAsCopied(bmp); bmp.close(); if (!same || !pasteSelection()) readImageFile(file); }).catch(() => readImageFile(file));
+      return;
+    }
     if (text && text.trim()) {
       const [x, y] = toWorld(W / 2 - 100, H / 2 - 20);
       const clean = text.replace(/\r/g, '');
@@ -2904,8 +3196,12 @@
   // ======================================================================
   // Inside a mode a single key does the job. Tools use the first letter of their name (like Ink2Go: P pen,
   // H highlighter, T text, E eraser, C cursor, X clear); colours sit on the number row.
-  // ordered by how useful they are: black, blue, red, green, yellow, orange, pink, white last
-  const KEY_COLORS = { 1: '#000000', 2: '#0a84ff', 3: '#ff3b30', 4: '#34c759', 5: '#ffd60a', 6: '#ff9500', 7: '#ff2d92', 8: '#ffffff' };
+  // the colours come in keyboard order, by how useful they are; white is last, on 0
+  const KEY_COLOR_LIST = [
+    ['1', '#000000', 'Black'], ['2', '#0a84ff', 'Blue'], ['3', '#ff3b30', 'Red'], ['4', '#34c759', 'Green'], ['5', '#ffd60a', 'Yellow'],
+    ['6', '#ff9500', 'Orange'], ['7', '#ff2d92', 'Pink'], ['8', '#af52de', 'Purple'], ['9', '#32d7e0', 'Turquoise'], ['0', '#ffffff', 'White'],
+  ];
+  const KEY_COLORS = Object.fromEntries(KEY_COLOR_LIST);
   const KEY_TOOLS = { p: 'pen', h: 'hl', e: 'eraser', l: 'line', a: 'arrow', r: 'rect', o: 'ellipse', t: 'text', n: 'note', v: 'select', q: 'laser', d: 'spot', m: 'measure', f: 'bucket', g: 'protractor' };
 
   function onKey(e) {
@@ -2916,14 +3212,32 @@
       else if (e.key === ' ') toggleTimerPause();
       else if (e.key === 'ArrowUp' || e.key === '+' || e.key === '=') adjustTimer(step);
       else if (e.key === 'ArrowDown' || e.key === '-') adjustTimer(-step);
+      else if (/^\d$/.test(e.key) && !e.ctrlKey) typeTimer(e.key);
       e.preventDefault();
       return;
     }
-    if (S.snip) { if (e.key === 'Escape') closeSnip(); return; }
+    if (S.snip) {
+      const sn = S.snip, st = (e.shiftKey ? 10 : 1) / dpr;
+      const mv = { ArrowLeft: [-st, 0], ArrowRight: [st, 0], ArrowUp: [0, -st], ArrowDown: [0, st] }[e.key];
+      const shape = { KeyR: 'rect', KeyO: 'ellipse', KeyP: 'free', KeyF: 'fixed' }[e.code];
+      if (e.key === 'Escape') closeSnip();
+      else if (mv) {
+        sn.x = clamp(sn.x + mv[0], 0, W); sn.y = clamp(sn.y + mv[1], 0, H);
+        if (sn.drag && sn.pts) sn.pts.push([sn.x, sn.y]);
+        drawSnip();
+      } else if (e.key === 'Enter' || e.key === ' ') {
+        if (sn.kind === 'color') pickColour();
+        else if (sn.drag || S.snipShape === 'fixed') finishSnip();
+        else { sn.drag = { x: sn.x, y: sn.y }; sn.pts = S.snipShape === 'free' ? [[sn.x, sn.y]] : null; drawSnip(); }
+      } else if (shape && sn.kind === 'region' && !sn.drag) setSnipShape(shape);
+      else return;
+      e.preventDefault();
+      return;
+    }
     if (editing) {
       if (e.key === 'Escape' || (e.key === 'Enter' && e.ctrlKey)) { commitText(); e.preventDefault(); }
       else if (e.ctrlKey && !e.altKey) {
-        // Ctrl + / Ctrl - change the text size while typing; Ctrl+1..8 change its colour
+        // Ctrl + / Ctrl - change the text size while typing; Ctrl+1..8 change its colour (0 = white)
         const dg = /^Digit\d$/.test(e.code) ? e.code.slice(5) : '';
         if (e.key === '+' || e.key === '=' || e.code === 'NumpadAdd') { textSize(1); e.preventDefault(); }
         else if (e.key === '-' || e.code === 'NumpadSubtract') { textSize(-1); e.preventDefault(); }
@@ -2935,6 +3249,7 @@
     if (e.target && e.target.tagName === 'INPUT') return;
     if (S.modal) return;
     if (e.isComposing) return;
+    if (menuKey(e)) { e.preventDefault(); return; }
     // Letters and digits follow the physical key, so the shortcuts also work on a Hebrew keyboard layout
     let k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
     if (/^Key[A-Z]$/.test(e.code)) k = e.code.slice(3).toLowerCase();
@@ -2970,9 +3285,10 @@
         else if (S.sel.size) { S.sel.clear(); requestLive(); }
         else if (S.zoom) exitZoom();
         else if (S.editor) closeEditor(false);
-        else if (S.surface === 'screen') setMode('cursor');
+        else leaveToCursor(); // from the screen drawing and from the whiteboard alike
         break;
       case 'Tab': S.tab = true; break;
+      case 'ContextMenu': if (S.mode === 'draw' && MB.x.radial) MB.x.radial(S.mouse.x, S.mouse.y); break; // the menu key of the keyboard
       case ' ': if (!S.space) { S.space = true; refreshUI(); } break;
       case 'Delete': case 'Backspace': deleteSelection(); break;
       case 'F1': showHelp(); break;
@@ -3131,11 +3447,11 @@
   // what the extras module (extras.js) may use
   MB.app = {
     S, api, el, icon, clamp, sleep, toast, openModal, closeModal, withDialog, setColor, setTool, cur, toWorld, replaceOne, addObjects,
-    refreshUI, requestRender, requestLive, savePrefs, restorePrefs, canvasBytes, bmpToCanvas, encodeCanvas, saveCanvas, startSnip, applyToolbarLayout, saveCfg, queueRects,
+    refreshUI, requestRender, requestLive, savePrefs, restorePrefs, canvasBytes, captureBytes, bmpToCanvas, encodeCanvas, saveCanvas, startSnip, applyToolbarLayout, saveCfg, queueRects,
     annotateCanvas, setMode, grab, handleCapture, cropCanvas, closeFlyouts, applyInteractivity, hk, dims: () => ({ W, H, dpr }),
     // used by the round menu (radial.js)
     changeSize, clearAll, undo, redo, newPage, toggleBoard, toggleToolbar, leaveToCursor, sizeKey, curSize,
-    isShape: (t) => SHAPES.includes(t), keyColors: KEY_COLORS,
+    isShape: (t) => SHAPES.includes(t), keyColors: KEY_COLOR_LIST, toolKey: (t) => (Object.keys(KEY_TOOLS).find((k) => KEY_TOOLS[k] === t) || '').toUpperCase(),
     setHK: (r) => { S.cfg = r.settings; HK = { hotkeys: r.settings.hotkeys, failed: r.failed, commands: HK.commands }; },
     getHK: () => HK,
   };
@@ -3203,7 +3519,9 @@
       kd('KeyO'); ok.o = S.tool === 'ellipse';
       kd('KeyD'); ok.d = S.tool === 'spot';
       kd('Digit2'); ok.blue = S.color === '#0a84ff';
-      kd('Digit8'); ok.white = S.color === '#ffffff';
+      kd('Digit8'); ok.purple = S.color === '#af52de';
+      kd('Digit9'); ok.turquoise = S.color === '#32d7e0';
+      kd('Digit0'); ok.white = S.color === '#ffffff';
       kd('Digit3'); ok.red = S.color === '#ff3b30';
       kd('Digit1'); ok.black = S.color === '#000000';
       setTool('pen');
@@ -3224,9 +3542,21 @@
       // copy, cut, paste
       kd('KeyA', { ctrlKey: true }); ok.selAll = S.sel.size === 1;
       kd('KeyC', { ctrlKey: true }); ok.copied = !!S.clip && S.clip.length === 1;
-      const dt = new DataTransfer(); dt.setData('text/plain', S.clipTag);
-      document.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
-      ok.pasted = cur().objects.length === 2;
+      const paste = async (fill) => { const dt = new DataTransfer(); await fill(dt); document.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })); await sleep(250); };
+      ok.instantPaste = S.clipMark.busy; // still being encoded: the objects themselves are pasted
+      await paste(() => {}); ok.pasted = cur().objects.length === 2;
+      S.sel = new Set([cur().objects[0]]); kd('KeyC', { ctrlKey: true });
+      for (let i = 0; i < 60 && S.clipMark.busy; i++) await sleep(30);
+      const pic = await selectionPicture([cur().objects[0]]), asFile = async (c) => new File([await canvasBytes(c)], 'image.png', { type: 'image/png' });
+      await paste(async (dt) => { dt.items.add(await asFile(pic)); }); ok.pasteOwnPicture = cur().objects.length === 3 && cur().objects[2].t === 'rect';
+      { const x = pic.getContext('2d'); x.fillStyle = '#123456'; x.fillRect(0, 0, pic.width, pic.height); }
+      await paste(async (dt) => { dt.items.add(await asFile(pic)); }); ok.pasteOtherPicture = cur().objects.length === 4 && cur().objects[3].t === 'image';
+      cur().objects.push({ t: 'text', x: 500, y: 500, text: 'שלום\nשתי שורות', color: '#000000', fs: 30 });
+      S.sel = new Set([cur().objects[4]]); kd('KeyC', { ctrlKey: true });
+      for (let i = 0; i < 60 && S.clipMark.busy; i++) await sleep(30);
+      ok.copyRealText = S.clipMark.text === 'שלום\nשתי שורות';
+      await paste((dt) => dt.setData('text/plain', 'שלום\r\nשתי שורות')); ok.pasteOwnText = cur().objects.length === 6 && cur().objects[5].fs === 30;
+      cur().objects.splice(2); S.sel = new Set([cur().objects[1]]); refreshUI();
       kd('KeyX', { ctrlKey: true }); ok.cut = cur().objects.length === 1 || cur().objects.length === 0;
       info.afterCut = cur().objects.length;
       // Ctrl+drag copies
@@ -3244,7 +3574,7 @@
       S.mode = 'draw'; refreshUI();
       ev('pointerdown', 700, 500, { button: 2, buttons: 2 }); ev('pointerup', 700, 500, { button: 2, buttons: 0 });
       const rm = document.querySelector('.radial');
-      ok.radial = !!rm && rm.querySelectorAll('.ri').length === 24;
+      ok.radial = !!rm && rm.querySelectorAll('.ri').length === 26;
       if (rm) {
         const cols = rm.querySelectorAll('.ri.rc');
         cols[1].click(); ok.radialColour = S.color === '#0a84ff' && !document.querySelector('.radial');
@@ -3261,7 +3591,33 @@
       kd('Equal', { key: '=', ctrlKey: true }); ok.textBigger = editing && editing.fs > fs0;
       kd('Minus', { key: '-', ctrlKey: true }); kd('Minus', { key: '-', ctrlKey: true }); ok.textSmaller = editing && editing.fs < fs0;
       kd('Digit2', { key: '2', ctrlKey: true }); ok.textColour = editing && editing.color === '#0a84ff';
+      editing.el.dispatchEvent(new WheelEvent('wheel', { ctrlKey: true, deltaY: -100, bubbles: true, cancelable: true })); ok.textWheel = editing.fs >= fs0;
+      kd('Digit0', { key: '0', ctrlKey: true }); ok.textWhite = editing.color === '#ffffff';
       commitText(); setTool('pen');
+      // one page: only "New page"; the menu key opens the round menu
+      S.spages.length = 1; S.spage = 0; S.screen = S.spages[0]; refreshUI();
+      ok.pagebarCompact = getComputedStyle(PB.prev).display === 'none' && getComputedStyle(PB.add).display !== 'none';
+      kd('ContextMenu', { key: 'ContextMenu' }); ok.menuKey = !!document.querySelector('.radial');
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }));
+      // moving through a menu with the keyboard
+      B.menu.click(); kd('ArrowDown', { key: 'ArrowDown' }); kd('ArrowDown', { key: 'ArrowDown' });
+      ok.menuDown = document.activeElement === document.querySelectorAll('.flyout:not([hidden]) .row')[1];
+      kd('ArrowRight', { key: 'ArrowRight' }); ok.menuAcross = document.activeElement.closest('.fly-col') === document.querySelectorAll('.flyout:not([hidden]) .fly-col')[1];
+      { const f = document.querySelector('.flyout:not([hidden])'); info.menuFits = [f.scrollHeight, f.clientHeight]; ok.menuNoScroll = f.scrollHeight <= f.clientHeight; }
+      kd('Escape', { key: 'Escape' }); ok.menuEsc = !document.querySelector('.flyout:not([hidden])') && S.mode === 'draw';
+      // exact region selection from the keyboard
+      S.snip = { kind: 'region', then: 'copy', src: document.createElement('canvas'), drag: null, pts: null, x: 100, y: 100 };
+      S.snip.src.width = W * dpr; S.snip.src.height = H * dpr; S.snip.sctx = S.snip.src.getContext('2d'); snipCanvas.width = W * dpr; snipCanvas.height = H * dpr;
+      kd('KeyO'); ok.snipShapeKey = S.snipShape === 'ellipse'; kd('KeyR');
+      kd('Enter', { key: 'Enter' }); for (let i = 0; i < 5; i++) kd('ArrowRight', { key: 'ArrowRight', shiftKey: true }); kd('ArrowDown', { key: 'ArrowDown' });
+      ok.snipKeys = !!S.snip.drag && Math.abs((S.snip.x - 100) * dpr - 50) < 0.01 && Math.abs((S.snip.y - 100) * dpr - 1) < 0.01;
+      kd('Escape', { key: 'Escape' }); ok.snipEsc = !S.snip;
+      // break timer: a typed number is the minutes
+      toggleTimer(); kd('Digit1', { key: '1' }); kd('Digit5', { key: '5' }); ok.timerDigits = timerTime.textContent === '15:00';
+      kd('Escape', { key: 'Escape' }); ok.timerEsc = !S.timer;
+      // Esc leaves the whiteboard, back to the mouse
+      S.mode = 'draw'; setSurface('board'); kd('Escape', { key: 'Escape' }); ok.escBoard = S.surface === 'screen' && S.mode === 'cursor';
+      S.mode = 'draw'; refreshUI();
       ok.pageBarAlways = !document.getElementById('pagebar').hidden;
       info.ok = ok; info.failed = Object.keys(ok).filter((k) => !ok[k]);
       S.mode = 'draw'; setTool('pen'); kd('KeyN', { ctrlKey: true }); // leave a second page and the round menu open for the screenshot

@@ -79,6 +79,35 @@
     return out;
   }
 
+  // Drop samples that lie on the straight line between their neighbours (position and radius, within tol).
+  // Hand-drawn ink keeps its look with roughly a fifth of the pieces, which is what makes big boards fast.
+  function thin(o, tol) {
+    const n = o.length / 3;
+    if (n < 3 || tol <= 0) return o;
+    const out = [o[0], o[1], o[2]];
+    let a = 0;
+    while (a < n - 1) {
+      let b = a + 1;
+      const ax = o[a * 3], ay = o[a * 3 + 1], ar = o[a * 3 + 2];
+      for (let c = a + 2; c < n && c - a < 48; c++) {
+        const dx = o[c * 3] - ax, dy = o[c * 3 + 1] - ay, dr = o[c * 3 + 2] - ar, L = dx * dx + dy * dy || 1e-9;
+        let ok = true;
+        for (let m = a + 1; m < c && ok; m++) {
+          const mx = o[m * 3] - ax, my = o[m * 3 + 1] - ay, t = (mx * dx + my * dy) / L;
+          ok = t >= 0 && t <= 1 && Math.abs(mx - dx * t) + Math.abs(my - dy * t) <= tol && Math.abs(o[m * 3 + 2] - ar - dr * t) <= tol;
+        }
+        if (!ok) break;
+        b = c;
+      }
+      out.push(o[b * 3], o[b * 3 + 1], o[b * 3 + 2]);
+      a = b;
+    }
+    return out;
+  }
+  // allowed error in world units for a given magnification: always well under a pixel on screen
+  const lodOf = (sc) => (sc <= 2.5 ? 0 : sc <= 10 ? 1 : 2);
+  const LOD_TOL = [0.1, 0.025, 0];
+
   // Union of one capsule per sample pair (samples i0..i1). Every capsule winds
   // the same way, so a non-zero fill has no holes on tight turns.
   function capsulePath(out, i0, i1) {
@@ -96,10 +125,12 @@
     return path;
   }
 
-  function strokeGeom(o) {
+  function strokeGeom(o, sc) {
+    const lod = lodOf(sc || 1);
     let g = geomCache.get(o);
-    if (g) return g;
-    g = {};
+    if (g && (g.lod === lod || g.line)) return g; // plain lines are true curves: one version fits every zoom
+    g = { lod };
+    const tol = LOD_TOL[lod];
     const pressure = !!o.pr && !o.hl;
     if (isRainbow(o) && !o.hl) {
       // colour runs along the stroke: split into short chunks, one hue each
@@ -113,18 +144,19 @@
       for (let i = 1; i < m; i++) {
         acc += Math.hypot(out[i * 3] - out[i * 3 - 3], out[i * 3 + 1] - out[i * 3 - 2]);
         if (acc >= chunkLen || i === m - 1) {
-          g.chunks.push({ path: capsulePath(out, i0, i), color: hueAt(total) });
+          const piece = thin(out.slice(i0 * 3, i * 3 + 3), tol);
+          g.chunks.push({ path: capsulePath(piece, 0, piece.length / 3 - 1), color: hueAt(total) });
           total += acc; acc = 0; i0 = i;
         }
       }
     } else if (pressure) {
-      const out = resample(o.pts, o.size, true);
+      const out = thin(resample(o.pts, o.size, true), tol);
       g.fill = capsulePath(out, 0, out.length / 3 - 1);
     } else {
       g.line = simplePath(o.pts);
     }
     if (isGlow(o) && !o.hl) {
-      if (pressure) { const c = resample(o.pts, o.size * 0.34, true); g.coreFill = capsulePath(c, 0, c.length / 3 - 1); }
+      if (pressure) { const c = thin(resample(o.pts, o.size * 0.34, true), tol); g.coreFill = capsulePath(c, 0, c.length / 3 - 1); }
       else g.coreLine = g.line || simplePath(o.pts);
     }
     geomCache.set(o, g);
@@ -139,7 +171,9 @@
   }
   function drawStroke(ctx, o, base, sc) {
     if (o.fillC) { ctx.fillStyle = o.fillC; ctx.fill(loopPath(o.pts)); }
-    const g = strokeGeom(o);
+    const g = strokeGeom(o, sc);
+    const off = g.dx || g.dy ? ctx.getTransform() : null;
+    if (off) ctx.translate(g.dx, g.dy);
     const glow = isGlow(o) && !o.hl;
     if (glow) ctx.shadowBlur = Math.max(7, o.size * 2.4) * sc;
     if (g.chunks) {
@@ -167,8 +201,71 @@
         ctx.strokeStyle = '#fff'; ctx.lineWidth = Math.max(0.8, o.size * 0.34); ctx.stroke(g.coreLine);
       }
     }
+    if (off) ctx.setTransform(off);
     ctx.globalAlpha = base;
   }
+
+  // The stroke being drawn right now. Pieces that can no longer change are painted once on a layer of their own,
+  // so a long line costs the same per frame as a short one. Glow and rainbow ink are painted whole (they overlap
+  // themselves in ways that cannot be split).
+  MB.LiveStroke = class {
+    constructor(w, h) { this.c = document.createElement('canvas'); this.c.width = w; this.c.height = h; this.x = this.c.getContext('2d'); this.done = 1; }
+    // paint pts[from..to] of the stroke; each piece runs from midpoint to midpoint like simplePath / resample
+    piece(x, o, from, to) {
+      const p = o.pts, n = p.length / 3;
+      if (o.pr && !o.hl) {
+        const pr = (i) => { let s = 0, c = 0; for (let j = Math.max(0, i - 2); j <= Math.min(n - 1, i + 2); j++) { s += p[j * 3 + 2]; c++; } return s / c; };
+        const out = [], step = Math.max(0.6, o.size * 0.12);
+        const mid = (i) => (i === 0 ? [p[0], p[1], pr(0)] : i >= n - 1 ? [p[(n - 1) * 3], p[(n - 1) * 3 + 1], pr(n - 1)] : [(p[i * 3] + p[i * 3 + 3]) / 2, (p[i * 3 + 1] + p[i * 3 + 4]) / 2, (pr(i) + pr(i + 1)) / 2]);
+        let a = mid(from - 1);
+        out.push(a[0], a[1], radiusAt(o.size, a[2]));
+        for (let i = from; i <= to; i++) {
+          const cx = p[i * 3], cy = p[i * 3 + 1], cp = pr(i), b = i === n - 2 ? mid(n - 1) : mid(i);
+          const steps = Math.max(1, Math.ceil((Math.hypot(cx - a[0], cy - a[1]) + Math.hypot(b[0] - cx, b[1] - cy)) / step));
+          for (let s = 1; s <= steps; s++) {
+            const t = s / steps, u = 1 - t;
+            out.push(u * u * a[0] + 2 * u * t * cx + t * t * b[0], u * u * a[1] + 2 * u * t * cy + t * t * b[1], radiusAt(o.size, u * u * a[2] + 2 * u * t * cp + t * t * b[2]));
+          }
+          a = b;
+        }
+        const thinned = thin(out, 0.05);
+        x.fillStyle = o.color; x.fill(capsulePath(thinned, 0, thinned.length / 3 - 1));
+        return;
+      }
+      x.strokeStyle = o.color; x.lineWidth = o.size; x.lineCap = 'round'; x.lineJoin = 'round';
+      x.beginPath();
+      if (from === 1) x.moveTo(p[0], p[1]); else x.moveTo((p[from * 3 - 3] + p[from * 3]) / 2, (p[from * 3 - 2] + p[from * 3 + 1]) / 2);
+      for (let i = from; i <= to; i++) {
+        if (i >= n - 1) x.lineTo(p[i * 3], p[i * 3 + 1]);
+        else x.quadraticCurveTo(p[i * 3], p[i * 3 + 1], (p[i * 3] + p[i * 3 + 3]) / 2, (p[i * 3 + 1] + p[i * 3 + 4]) / 2);
+      }
+      if (to === n - 2) x.lineTo(p[(n - 1) * 3], p[(n - 1) * 3 + 1]);
+      x.stroke();
+    }
+    // o: the stroke so far, ctx: already in world space
+    draw(ctx, o) {
+      const n = o.pts.length / 3;
+      if (n < 8) { MB.drawObj(ctx, { t: 'stroke', ...o }); return; }
+      const m = ctx.getTransform(), key = [m.a, m.e, m.f].join();
+      if (this.pts !== o.pts || this.key !== key || n < this.n) { this.pts = o.pts; this.key = key; this.done = 1; this.x.setTransform(1, 0, 0, 1, 0, 0); this.x.clearRect(0, 0, this.c.width, this.c.height); } // a new stroke, or the view moved
+      this.n = n;
+      const hold = o.pr && !o.hl ? 4 : 2; // the last few points can still change the curve
+      const upTo = n - 1 - hold;
+      if (upTo >= this.done) { this.x.setTransform(m); this.piece(this.x, o, this.done, upTo); this.done = upTo + 1; }
+      if (o.hl) {
+        // see-through ink must be laid down in one go: finish it on a copy of the layer
+        if (!this.t) { this.t = document.createElement('canvas'); this.t.width = this.c.width; this.t.height = this.c.height; this.tx = this.t.getContext('2d'); }
+        this.tx.setTransform(1, 0, 0, 1, 0, 0); this.tx.clearRect(0, 0, this.t.width, this.t.height); this.tx.drawImage(this.c, 0, 0);
+        this.tx.setTransform(m); this.piece(this.tx, o, this.done, n - 2);
+        ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 0.4; ctx.drawImage(this.t, 0, 0); ctx.globalAlpha = 1;
+      } else {
+        ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.drawImage(this.c, 0, 0);
+        ctx.setTransform(m); this.piece(ctx, o, this.done, n - 2);
+      }
+      ctx.setTransform(m);
+    }
+    free() { this.c.width = this.c.height = 0; if (this.t) this.t.width = this.t.height = 0; }
+  };
 
   // ---- text --------------------------------------------------------------
   function fontOf(o) { return `${o.fs}px "Segoe UI", Arial, sans-serif`; }
@@ -236,10 +333,21 @@
   }
 
   // ---- images ------------------------------------------------------------
-  const IMG_CACHE_MAX = 120;
+  // Kept while in use; the oldest go once there are too many or they are too big together. Pictures needed by the
+  // drawing pass that is running are never dropped (dropping them would reload them for ever on a crowded page).
+  const IMG_CACHE_MAX = 120, IMG_CACHE_CHARS = 120e6;
+  let imgChars = 0, pass = 0;
+  function trimImgs() {
+    for (const [k, im] of imgCache) {
+      if (imgCache.size <= IMG_CACHE_MAX && imgChars <= IMG_CACHE_CHARS) return;
+      if (im.mbPass === pass) return; // oldest first: everything after this one is in use as well
+      imgCache.delete(k); imgChars -= k.length;
+    }
+  }
   function getImg(src) {
     let im = imgCache.get(src);
     if (im) {
+      im.mbPass = pass;
       imgCache.delete(src);
       imgCache.set(src, im);
       return im;
@@ -247,11 +355,9 @@
     im = new Image();
     im.onload = () => MB.onImageLoad && MB.onImageLoad();
     im.src = src;
-    imgCache.set(src, im);
-    if (imgCache.size > IMG_CACHE_MAX) {
-      const oldest = imgCache.keys().next().value;
-      imgCache.delete(oldest);
-    }
+    im.mbPass = pass;
+    imgCache.set(src, im); imgChars += src.length;
+    trimImgs();
     return im;
   }
   MB.getImg = getImg;
@@ -512,12 +618,14 @@
   };
 
   // ---- whole scene -------------------------------------------------------
-  // opt: { dpr, view:{x,y,k}, skip }
+  // opt: { dpr, view:{x,y,k}, skip (an object or a Set of them), clip:[x0,y0,x1,y1] } — clip is in canvas pixels: only that part is redrawn
   MB.renderScene = function (ctx, scene, opt) {
-    const dpr = opt.dpr, v = opt.view;
+    const dpr = opt.dpr, v = opt.view, clip = opt.clip, skips = opt.skip instanceof Set;
     const cw = ctx.canvas.width, ch = ctx.canvas.height;
+    pass++;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
+    if (clip) { ctx.save(); ctx.beginPath(); ctx.rect(clip[0], clip[1], clip[2] - clip[0], clip[3] - clip[1]); ctx.clip(); }
     ctx.clearRect(0, 0, cw, ch);
     const bg = scene.bg;
     if (bg && bg.color) {
@@ -533,30 +641,29 @@
       ctx.imageSmoothingQuality = 'high';
       ctx.drawImage(bg.image, 0, 0, bg.w, bg.h);
     }
-    // strokes entirely outside the visible area are neither built nor painted (big boards stay fast)
-    const vx0 = -v.x / v.k, vy0 = -v.y / v.k, vx1 = vx0 + cw / (dpr * v.k), vy1 = vy0 + ch / (dpr * v.k);
+    // objects entirely outside the visible (or redrawn) area are neither built nor painted: big boards stay fast
+    const cx0 = clip ? clip[0] : 0, cy0 = clip ? clip[1] : 0, cx1 = clip ? clip[2] : cw, cy1 = clip ? clip[3] : ch, q = dpr * v.k;
+    const vx0 = cx0 / q - v.x / v.k, vy0 = cy0 / q - v.y / v.k, vx1 = cx1 / q - v.x / v.k, vy1 = cy1 / q - v.y / v.k;
     for (const o of scene.objects) {
-      if (o === opt.skip) continue;
-      if (o.t === 'stroke' && strokeOutside(o, vx0, vy0, vx1, vy1)) continue;
+      if (skips ? opt.skip.has(o) : o === opt.skip) continue;
+      const b = MB.paintBox(o, q);
+      if (b[2] < vx0 || b[0] > vx1 || b[3] < vy0 || b[1] > vy1) continue;
       MB.drawObj(ctx, o);
     }
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
+    if (clip) ctx.restore();
   };
-  const strokeBox = new WeakMap();
-  function strokeOutside(o, x0, y0, x1, y1) {
-    const pts = o.pts;
-    if (!pts || pts.length < 3) return false;
-    let b = strokeBox.get(o);
-    if (!b || b.n !== pts.length) {
-      let a = Infinity, c = Infinity, d = -Infinity, e = -Infinity;
-      for (let i = 0; i < pts.length; i += 3) { const x = pts[i], y = pts[i + 1]; if (x < a) a = x; if (x > d) d = x; if (y < c) c = y; if (y > e) e = y; }
-      const m = (o.size || 4) * 3 + 24; // pen width, glow and pressure bulge
-      b = { n: pts.length, x0: a - m, y0: c - m, x1: d + m, y1: e + m };
-      strokeBox.set(o, b);
-    }
-    return b.x1 < x0 || b.x0 > x1 || b.y1 < y0 || b.y0 > y1;
-  }
+  // Everything an object can paint, as [x0,y0,x1,y1] in world units: its box plus line width, glow and note shadow.
+  // q = canvas pixels per world unit (note shadows are a fixed number of pixels).
+  MB.paintBox = function (o, q) {
+    const b = MB.bounds(o), w = o.size || (o.t === 'text' ? o.fs * 0.14 : 0) || 4;
+    let m = w * 2 + 4;
+    if (isGlow(o)) m += Math.max(7, w * 2.4) * 2;
+    if (o.note) m += 24 / (q || 1);
+    if (o.t === 'text') m += o.fs * 0.4; // letters may lean or hang a little outside the measured box
+    return [b.x - m, b.y - m, b.x + b.w + m, b.y + b.h + m];
+  };
 
   MB.isDark = function (hex) {
     const n = parseInt(String(hex).slice(1), 16);
@@ -752,6 +859,12 @@
         }
         n.pts = p;
         if (uni) n.size = o.size * uni;
+        // only moved: the finished shape and box are the same ones, shifted
+        if (T.type === undefined) {
+          const g = geomCache.get(o), b = localCache.get(o);
+          if (g) geomCache.set(n, { ...g, dx: (g.dx || 0) + T.dx, dy: (g.dy || 0) + T.dy });
+          if (b) localCache.set(n, { ...b, x: b.x + T.dx, y: b.y + T.dy });
+        }
         break;
       }
       case 'line': case 'arrow': case 'darrow': {
@@ -834,7 +947,8 @@
   // Returns null when untouched, otherwise the surviving pieces (maybe none).
   MB.eraseStroke = function (o, x, y, r) {
     const p = o.pts, n = p.length / 3;
-    const rr = r + o.size / 2;
+    const rr = r + o.size / 2, bb = MB.localBounds(o);
+    if (x < bb.x - rr || y < bb.y - rr || x > bb.x + bb.w + rr || y > bb.y + bb.h + rr) return null;
     const dead = new Uint8Array(n);
     let any = false;
     for (let i = 0; i < n; i++) {

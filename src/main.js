@@ -28,7 +28,7 @@ const COMMANDS = {
   whiteboard: ['White board', 'whiteboard', ''],
   blackboard: ['Black board', 'blackboard', ''],
   eye: ['Hide / show all ink', 'eye', ''],
-  toggleVisible: ['Hide / show MultiBoard completely', '', 'Alt+Shift+H'],
+  toggleVisible: ['Hide / show MultiBoard completely', '', 'Shift+Alt+H'],
   snip: ['Capture region (uses the output setting)', 'snip', 'Shift+Alt+S'],
   snipSave: ['Capture region to a file', 'snip-save', ''],
   captureFull: ['Capture full screen', 'capture-full', 'PrintScreen'],
@@ -415,15 +415,26 @@ const boardFile = (id) => path.join(boardsDir(), id + '.json');
 const indexFile = () => path.join(boardsDir(), 'index.json');
 const validId = (id) => typeof id === 'string' && /^[a-z0-9]{1,40}$/.test(id);
 const ASSET_NAME_RE = /^[a-f0-9]{16,64}\.(png|jpg|jpeg|webp|gif)$/i;
-async function externalizeBoardJson(json) {
+// Pictures are stored once, as files; the board only keeps their names. Returns the text to write and the name of every
+// picture in order, or { missing } when the window names a picture file that is no longer there (full: nothing better can be sent).
+async function externalizeBoardJson(json, full) {
   let d;
-  try { d = JSON.parse(json); } catch { return json; }
-  if (!d || !Array.isArray(d.pages)) return json;
+  try { d = JSON.parse(json); } catch { return { json }; }
+  if (!d || !Array.isArray(d.pages)) return { json };
   let dirReady = false, changed = false;
+  const pics = [];
   for (const p of d.pages) {
     if (!p || !Array.isArray(p.objects)) continue;
     for (const o of p.objects) {
-      if (!o || o.t !== 'image' || typeof o.src !== 'string' || !o.src.startsWith('data:image/')) continue;
+      if (!o || o.t !== 'image') continue;
+      pics.push(String(o.src));
+      if (typeof o.src !== 'string') continue;
+      if (o.src.startsWith('asset://')) {
+        if (!ASSET_NAME_RE.test(o.src.slice(8))) continue;
+        try { await fs.promises.access(path.join(assetsDir(), o.src.slice(8))); } catch { if (!full) return { missing: true }; }
+        continue;
+      }
+      if (!o.src.startsWith('data:image/')) continue;
       const m = o.src.match(/^data:image\/(png|jpeg|jpg|webp|gif);base64,(.+)$/i);
       if (!m) continue;
       const ext = m[1].toLowerCase() === 'jpeg' ? 'jpg' : m[1].toLowerCase();
@@ -433,10 +444,11 @@ async function externalizeBoardJson(json) {
       const file = path.join(assetsDir(), name);
       try { await fs.promises.access(file); } catch { await fs.promises.writeFile(file, buf); }
       o.src = 'asset://' + name;
+      pics[pics.length - 1] = o.src;
       changed = true;
     }
   }
-  return changed ? JSON.stringify(d) : json;
+  return { json: changed ? JSON.stringify(d) : json, pics };
 }
 async function hydrateBoardJson(json) {
   let d;
@@ -557,11 +569,13 @@ function registerIpc() {
     commands: Object.entries(COMMANDS).map(([id, v]) => ({ id, label: v[0], def: v[2] })),
   }));
   ipcMain.handle('settings-set', (_e, next) => {
+    const keysBefore = JSON.stringify([settings.hotkeys, settings.general.lang]), startBefore = settings.general.startWithWindows;
     merge(settings, next);
     if (next && next.hotkeys) for (const k of Object.keys(COMMANDS)) if (typeof next.hotkeys[k] === 'string') settings.hotkeys[k] = next.hotkeys[k];
     saveSettings();
-    if (!selfTestDir) { registerHotkeys(); createTray(); }
-    applyStartup();
+    // moving or shrinking the toolbar saves settings too: leave the shortcuts and the tray icon alone then
+    if (!selfTestDir && JSON.stringify([settings.hotkeys, settings.general.lang]) !== keysBefore) { registerHotkeys(); createTray(); }
+    if (settings.general.startWithWindows !== startBefore) applyStartup();
     return { settings, failed: failedHotkeys };
   });
   ipcMain.handle('settings-reset', () => {
@@ -608,12 +622,15 @@ function registerIpc() {
   ipcMain.handle('board-write', (_e, id, json, meta) => withIndexLock(async () => {
     if (!validId(id)) return;
     await fs.promises.mkdir(boardsDir(), { recursive: true });
-    await writeAtomic(boardFile(id), await externalizeBoardJson(json));
+    const ext = await externalizeBoardJson(json, !!(meta && meta.full));
+    if (ext.missing) return { missing: true }; // nothing written: the window sends the pictures again
+    await writeAtomic(boardFile(id), ext.json);
     const index = await readIndex();
     let e = index.find((b) => b.id === id);
     if (!e) { e = { id }; index.push(e); }
     Object.assign(e, { name: String((meta && meta.name) || e.name || 'Board'), thumb: (meta && meta.thumb) || e.thumb || '', updated: Date.now() });
     await writeIndex(index);
+    return { pics: ext.pics };
   }));
   ipcMain.handle('board-meta', (_e, id, meta) => withIndexLock(async () => {
     const index = await readIndex();
@@ -721,7 +738,11 @@ function registerIpc() {
     return { x: p.x - b.x, y: p.y - b.y };
   });
 
-  ipcMain.handle('capture-screen', async (_e, whole) => (whole ? await grabDisplay(currentDisplay()) : await grabWindowArea()).toPNG());
+  ipcMain.handle('capture-screen', async (_e, whole) => {
+    const img = whole ? await grabDisplay(currentDisplay()) : await grabWindowArea();
+    const { width: w, height: h } = img.getSize(), data = img.toBitmap();
+    return data.length === w * h * 4 ? { w, h, data } : { png: img.toPNG() };
+  });
 
   ipcMain.handle('list-windows', async () => {
     const sources = await desktopCapturer.getSources({ types: ['window'], thumbnailSize: { width: 320, height: 200 } });
@@ -805,9 +826,10 @@ function registerIpc() {
 
   // Electron 45 replaced clipboard.writeImage with the web-style ClipboardItem API
   ipcMain.handle('copy-image', async (_e, buf) => {
+    if (selfTestDir) return; // the self-test never touches the user's clipboard
     await clipboard.write([new ClipboardItem({ 'image/png': new Blob([Buffer.from(buf)], { type: 'image/png' }) })]);
   });
-  ipcMain.handle('copy-text', async (_e, text) => { await clipboard.writeText(String(text)); });
+  ipcMain.handle('copy-text', async (_e, text) => { if (!selfTestDir) await clipboard.writeText(String(text)); });
 
   ipcMain.handle('save-board', async (_e, json) => {
     const r = await dialog.showSaveDialog(win, {

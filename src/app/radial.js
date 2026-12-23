@@ -1,6 +1,6 @@
 'use strict';
 // Round quick menu (right-click while drawing): tools, colours, thickness and a few actions in reach of the pen.
-//   inner ring  = tools        middle ring = the eight number-key colours        outer ring = actions
+//   inner ring  = tools        middle ring = the ten number-key colours        outer ring = actions
 //   centre      = thickness (− / +, or the mouse wheel over the menu)
 (function () {
   const MB = window.MB, A = MB.app, S = A.S, el = A.el, clamp = A.clamp;
@@ -18,7 +18,7 @@
     ['select', 'cursor', 'V', 'Select'],
     ['laser', 'laser', 'Q', 'Laser pointer'],
     ['spot', 'spot', 'D', 'Spotlight'],
-    ['shape', null, 'A', 'Shapes and lines'],
+    ['shape', null, '', 'Shapes and lines'],
   ];
   const ACTIONS = [
     ['undo', 'Undo', 'Ctrl+Z', () => A.undo()],
@@ -68,19 +68,17 @@
     // tools
     TOOLS.forEach(([id, ic, key, label], i) => {
       const isShape = id === 'shape';
-      const html = A.icon(isShape ? S.shapeTool : ic) + keyTag(key);
+      const html = A.icon(isShape ? S.shapeTool : ic) + keyTag(isShape ? A.toolKey(S.shapeTool) : key);
       const active = isShape ? A.isShape(S.tool) : S.tool === id;
       place(m, R_TOOLS, i, TOOLS.length, 40, 'rt' + (active ? ' active' : ''), label, html, () => { close(); A.setTool(isShape ? S.shapeTool : id); });
     });
 
-    // colours (1 to 8, the same as the number keys)
-    const cols = A.keyColors;
-    Object.keys(cols).forEach((k, i, all) => {
-      const c = cols[k];
+    // colours (1 to 9 and 0, the same as the number keys)
+    A.keyColors.forEach(([k, c, name], i, all) => {
       // half a step round, so a colour sits between two tools instead of right behind one
-      const b = place(m, R_COLORS, i, all.length, 30, 'rc' + (c === S.color ? ' active' : ''), c, keyTag(k), () => { close(); A.setColor(c); }, 0.5);
+      const b = place(m, R_COLORS, i, all.length, 30, 'rc' + (c === S.color ? ' active' : ''), name, keyTag(k), () => { close(); A.setColor(c); }, 0.5);
       b.style.background = c;
-      b.style.color = c === '#ffffff' || c === '#ffd60a' ? '#000' : '#fff';
+      b.style.color = ['#ffffff', '#ffd60a', '#32d7e0'].includes(c) ? '#000' : '#fff';
     });
 
     // actions

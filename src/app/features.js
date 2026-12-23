@@ -382,7 +382,7 @@
       const t = document.createElement('canvas');
       t.width = Math.max(1, Math.round(canvas.width * k)); t.height = Math.max(1, Math.round(canvas.height * k));
       t.getContext('2d').drawImage(canvas, 0, 0, t.width, t.height);
-      const bytes = await A.canvasBytes(canvas);
+      const bytes = await A.captureBytes(canvas);
       await api.invoke('capture-save-hist', bytes, { w: canvas.width, h: canvas.height, thumb: t.toDataURL('image/jpeg', 0.72) });
     } catch { /* non-fatal */ }
   };
