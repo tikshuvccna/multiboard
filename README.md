@@ -22,4 +22,4 @@ Produces a setup installer and a portable `.exe` in `dist/` (unsigned).
 ## Notes
 
 - Windows only for now; a Rust rewrite for Windows, macOS and Linux is planned once the feature set is final.
-- Test aids: `electron . --selftest=<dir>`, and `--cmd=<command>` to drive a running copy.
+- Test aids: `electron . --selftest=<dir>` (add `--stages=search,keys` for chosen parts only), and `--cmd=<command>` to drive a running copy.

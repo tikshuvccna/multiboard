@@ -43,7 +43,7 @@
     surface: 'screen', // 'screen' | 'board'
     tool: 'pen',
     shapeTool: 'arrow',
-    color: '#ff3b30',
+    colors: { pen: '#ff3b30', hl: '#ffd60a' }, // read and set through S.color
     fx: '',
     hue: 0,
     fade: 0,
@@ -82,6 +82,7 @@
     snipShape: 'rect',
     lastSnip: null,
     modal: false,
+    search: false, // the command search is open (palette.js)
     editor: false,
     editorPage: null,
     dialog: 0,
@@ -91,6 +92,11 @@
     mouse: { x: -100, y: -100 },
   };
   S.spages = [S.screen];
+  // the highlighter keeps a colour of its own: a black pen never means highlighting in black
+  Object.defineProperty(S, 'color', {
+    get: () => S.colors[S.tool === 'hl' ? 'hl' : 'pen'],
+    set: (c) => { S.colors[S.tool === 'hl' ? 'hl' : 'pen'] = c; },
+  });
   MB.S = S;
 
   let G = null; // active pointer gesture
@@ -497,10 +503,10 @@
   // Boards on disk (several whiteboards, each with pages)
   // ======================================================================
   let saveTimer = 0;
-  let boardsLoaded = false;
-  async function ensureBoardLoaded() {
-    if (boardsLoaded) return;
-    boardsLoaded = true;
+  let boardLoading = null, boardReady = false;
+  // reads the last whiteboard once; whoever asks while it is still being read waits for the same reading
+  function ensureBoardLoaded() { return boardLoading || (boardLoading = loadLastBoard()); }
+  async function loadLastBoard() {
     try {
       const list = (await api.invoke('boards-list')).sort((a, b) => b.updated - a.updated);
       if (list.length) {
@@ -509,6 +515,7 @@
       }
       if (!S.boardId) { S.boardId = newBoardId(); S.boardName = 'Board 1'; }
     } catch { if (!S.boardId) S.boardId = newBoardId(); }
+    boardReady = true;
     refreshUI(); render();
   }
   let savedPics = new Map(); // picture data -> its file name in the boards folder
@@ -687,6 +694,7 @@
     if (!cur().objects.length) return;
     pushUndo(); cur().objects = []; S.sel.clear(); S.stampN = 1; requestRender();
   }
+  function selectAll() { S.tool = 'select'; S.mode = 'draw'; S.sel = new Set(cur().objects); refreshUI(); requestLive(); }
   function deleteSelection() {
     if (!S.sel.size) return;
     pushUndo();
@@ -1457,7 +1465,7 @@
   // ======================================================================
   // Modes
   // ======================================================================
-  const overlayActive = () => !!(S.snip || S.timer || S.modal || S.dialog);
+  const overlayActive = () => !!(S.snip || S.timer || S.modal || S.dialog || S.search);
   let lastInteractive = null;
   function applyInteractivity() {
     const pass = S.hold > 0 || (S.surface === 'screen' && S.mode === 'cursor' && !S.zoom && !overlayActive());
@@ -1530,14 +1538,16 @@
     if (editing) commitText();
     if (S.zoom) exitZoom();
     S.surface = s; S.sel.clear(); G = null; S.measure = null;
-    if (s === 'board') { S.mode = 'draw'; S.inkHidden = false; if (!boardsLoaded) void ensureBoardLoaded(); }
+    if (s === 'board') { S.mode = 'draw'; S.inkHidden = false; void ensureBoardLoaded(); }
     else S.editor = false;
     refreshUI(); render();
   }
   function toggleBoard(color) {
     if (S.surface === 'board' && (!color || cur().bg.color === color)) { setSurface('screen'); setMode('cursor'); return; }
     setSurface('board');
-    if (color) setBoardBg(color);
+    if (!color) return;
+    // the first time, the saved board is still on its way from the disk and would replace the colour
+    if (boardReady) setBoardBg(color); else ensureBoardLoaded().then(() => { if (S.surface === 'board') setBoardBg(color); });
   }
   function setBoardBg(color) {
     cur().bg.color = color;
@@ -2200,6 +2210,11 @@
     }
     tickTimer();
   }
+  function startTimerFor(min) {
+    if (!S.timer) toggleTimer();
+    S.timer.end = Date.now() + min * 60000;
+    tickTimer();
+  }
   // typing a number sets the minutes: 5, or 1 and 5 for fifteen
   function typeTimer(digit) {
     const t = S.timer, now = Date.now();
@@ -2379,6 +2394,7 @@
     pause: '<path d="M8 5v14M16 5v14"/>',
     timer: '<circle cx="12" cy="13" r="7"/><path d="M12 9v4l2.5 2M9 3h6"/>',
     menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
+    search: '<path d="M3 6h15M3 11h6M3 16h5"/><circle cx="15" cy="14" r="4.500"/><path d="M21.500 20.500l-3.200-3.200"/>',
     save: '<path d="M5 4h11l3 3v13H5z"/><path d="M8 4v5h7V4M8 20v-6h8v6"/>',
     copy: '<rect x="8" y="8" width="12" height="12" rx="1"/><path d="M16 8V4H4v12h4"/>',
     pdf: '<path d="M6 3h9l4 4v14H6z"/><path d="M15 3v4h4M9 13h6M9 17h6"/>',
@@ -2423,14 +2439,14 @@
     return b;
   }
   const sep = () => toolbar.appendChild(el('div', 'sep'));
-  function makeFlyout(btn, build) {
+  function makeFlyout(btn, build, title) {
     const f = el('div', 'flyout');
     f.hidden = true;
     f.addEventListener('click', (e) => e.stopPropagation());
     f.addEventListener('pointerdown', (e) => e.stopPropagation());
     toolbar.appendChild(f);
     btn.classList.add('has-fly');
-    const fly = { el: f, btn, build };
+    const fly = { el: f, btn, build, title: title || '' };
     flyouts.push(fly);
     return fly;
   }
@@ -2466,7 +2482,21 @@
     if (selFx) selFx.hidden = true;
     queueRects();
   }
+  // Every row of every menu, for the command search: the menus stay the one list of what the program can do.
+  // While `harvest` is set, building a menu only notes its rows.
+  let harvest = null;
+  function menuItems() {
+    const list = [];
+    try {
+      for (const fly of flyouts) { harvest = { list, group: fly.title }; fly.build(el('div')); }
+    } finally { harvest = null; }
+    return list;
+  }
   function row(parent, ic, label, hint, fn, opts) {
+    if (harvest) {
+      harvest.list.push({ group: harvest.group, ic, label, hint, fn, check: opts ? opts.check : undefined, keep: !!(opts && opts.keep) });
+      return el('button');
+    }
     const b = el('button', 'row' + (opts && opts.active ? ' active' : ''));
     b.innerHTML = icon(ic) + '<span></span>';
     b.children[1].textContent = label;
@@ -2501,7 +2531,7 @@
     rows[to].focus();
     return true;
   }
-  const flyLabel = (p, t) => p.appendChild(el('div', 'fly-label', t));
+  const flyLabel = (p, t) => { if (harvest) harvest.group = t; return p.appendChild(el('div', 'fly-label', t)); };
 
   let HK = { hotkeys: {}, failed: [] };
   const hk = (n) => String(HK.hotkeys[n] || '').replace(/^Alt\+Shift\+/, 'Shift+Alt+'); // one spelling everywhere
@@ -2552,7 +2582,7 @@
       f.appendChild(g);
       flySep(f);
       row(f, 'fill', 'Filled shapes', '', () => { S.fill = !S.fill; }, { check: S.fill, keep: () => shapesFly });
-    });
+    }, 'Shapes and lines');
 
     tbBtn('text', 'text', 'Text (T)', () => setTool('text'));
 
@@ -2575,19 +2605,20 @@
       row(f, 'magic', 'Ink to shape', '', () => { S.assist = !S.assist; refreshUI(); }, { check: S.assist });
       row(f, 'timer', `Fading ink: ${S.fade ? S.fade + ' s' : 'off'}`, '', () => { S.fade = FADES[(FADES.indexOf(S.fade) + 1) % FADES.length]; }, { keep: () => moreFly });
       row(f, 'hide', 'Hide ink on screen', 'I', toggleInk, { check: S.inkHidden });
-    });
+    }, 'Tools');
 
     sep();
-    const col = tbBtn('color', 'pen', 'Colour, ink style & thickness', () => openFlyout(colFly));
+    let keysOpen = false; // the ten keys to put a colour on are showing
+    const col = tbBtn('color', 'pen', 'Colour, ink style & thickness', () => { keysOpen = false; openFlyout(colFly); });
     col.innerHTML = '<span class="swatch"></span>';
     const colFly = makeFlyout(col, (f) => {
       const g = el('div', 'swatches');
-      for (const c of COLORS) {
+      for (const c of COLORS.concat(KEY_COLOR_LIST.map((x) => x[1]).filter((x) => !COLORS.includes(x)))) {
         const s = el('button', 'sw' + (c === S.color ? ' active' : ''));
         s.style.background = c;
         const key = KEY_COLOR_LIST.find((x) => x[1] === c); // show which number key picks it
         s.title = key ? key[2] : c;
-        if (key) { s.textContent = key[0]; s.style.color = ['#ffffff', '#ffd60a', '#32d7e0'].includes(c) ? '#000' : '#fff'; }
+        if (key) { s.textContent = key[0]; s.style.color = inkOn(c); }
         s.onclick = () => { setColor(c); g.querySelectorAll('.sw').forEach((x) => x.classList.toggle('active', x === s)); upd(); };
         g.appendChild(s);
       }
@@ -2598,6 +2629,19 @@
       inp.oninput = () => { setColor(inp.value); upd(); };
       cu.append(inp, 'Any colour…');
       f.appendChild(cu);
+      // the number keys can hold other colours
+      const kr = el('div', 'keyrow'), kt = el('div', 'keychips'), open = el('button', 'row', 'Put this colour on a number key…');
+      kt.hidden = !keysOpen;
+      for (const [k, c, name] of KEY_COLOR_LIST) {
+        const b = el('button', 'sw', k);
+        b.style.background = c; b.style.color = inkOn(c); b.title = name;
+        b.onclick = () => { keysOpen = false; setKeyColor(k, S.color); showFlyout(colFly); };
+        kt.appendChild(b);
+      }
+      open.onclick = () => { keysOpen = !keysOpen; showFlyout(colFly); };
+      kr.append(open, kt);
+      if (keyColorsChanged()) { const rs = el('button', 'row', 'Original number-key colours'); rs.onclick = () => { resetKeyColors(); showFlyout(colFly); }; kr.appendChild(rs); }
+      f.appendChild(kr);
       flySep(f);
       flyLabel(f, 'Ink style');
       const chips = el('div', 'chips');
@@ -2666,6 +2710,7 @@
       row(f, 'mirror', 'DemoMirror — show on another screen', hk('mirror'), () => MB.f.mirror());
     });
 
+    tbBtn('search', 'search', 'Search for any command ( / )', () => MB.x.search());
     const menu = tbBtn('menu', 'menu', 'Menu', () => openFlyout(menuFly));
     const menuFly = makeFlyout(menu, (fly) => {
       let f = flyCol(fly);
@@ -2688,6 +2733,7 @@
       row(f, 'folder', 'Open project…', '', openBoardFile);
       row(f, 'save', 'Save project…', 'Ctrl+Alt+S', saveBoardFile);
       flyLabel(f, 'MultiBoard');
+      row(f, 'search', 'Search for any command…', '/', () => MB.x.search());
       row(f, 'gear', 'Settings…', hk('settings') || 'F10', () => MB.x.showSettings());
       row(f, 'help', 'Shortcuts & help', 'F1', showHelp);
       row(f, 'screens', 'Choose screen…', hk('screens'), () => MB.x.showScreens());
@@ -2701,7 +2747,7 @@
       S.cfg.general.toolbar.mini = !S.cfg.general.toolbar.mini;
       saveCfg(); applyToolbarLayout();
     });
-    for (const id of ['capture', 'menu', 'mini']) B[id].classList.add('keep');
+    for (const id of ['capture', 'search', 'menu', 'mini']) B[id].classList.add('keep');
     B.mini.classList.add('minibtn');
 
     try {
@@ -2869,6 +2915,20 @@
     selbarKey = key;
   }
 
+  const PATTERN_NAMES = { none: 'plain', grid: 'grid', dots: 'dots', lines: 'lines', axis: 'x / y axes' };
+  function setPattern(p) {
+    const bg = cur().bg;
+    bg.pattern = p;
+    if (p === 'axis') [bg.ax, bg.ay] = toWorld(W / 2, H / 2);
+    scheduleSave(); render();
+    toast('Background: ' + PATTERN_NAMES[p], [], 1400);
+  }
+  function cycleGlass() {
+    const bg = cur().bg, steps = [1, 0.8, 0.5, 0.2];
+    bg.alpha = steps[(steps.indexOf(bg.alpha === undefined ? 1 : bg.alpha) + 1) % steps.length];
+    scheduleSave(); render();
+    toast(bg.alpha === 1 ? 'Solid board' : `See-through board: ${Math.round((1 - bg.alpha) * 100)}% of the live screen shows`, [], 1800);
+  }
   const PB = {};
   function buildPagebar() {
     const mk = (id, html, tip, fn, cls) => {
@@ -2889,19 +2949,8 @@
     custom.type = 'color'; custom.className = 'bgcustom bo'; custom.title = 'Any background colour';
     custom.oninput = () => setBoardBg(custom.value);
     pagebar.appendChild(custom);
-    mk('pattern', icon('grid'), 'Background: plain / grid / dots / lines / axes', () => {
-      const bg = cur().bg;
-      bg.pattern = PATTERNS[(PATTERNS.indexOf(bg.pattern || 'none') + 1) % PATTERNS.length];
-      if (bg.pattern === 'axis') [bg.ax, bg.ay] = toWorld(W / 2, H / 2);
-      scheduleSave(); render();
-      toast('Background: ' + { none: 'plain', grid: 'grid', dots: 'dots', lines: 'lines', axis: 'x / y axes' }[bg.pattern], [], 1400);
-    }, 'bo');
-    mk('glass', icon('glass'), 'See-through board — the live screen stays visible behind it', () => {
-      const bg = cur().bg, steps = [1, 0.8, 0.5, 0.2];
-      bg.alpha = steps[(steps.indexOf(bg.alpha === undefined ? 1 : bg.alpha) + 1) % steps.length];
-      scheduleSave(); render();
-      toast(bg.alpha === 1 ? 'Solid board' : `See-through board: ${Math.round((1 - bg.alpha) * 100)}% of the live screen shows`, [], 1800);
-    }, 'bo');
+    mk('pattern', icon('grid'), 'Background: plain / grid / dots / lines / axes', () => setPattern(PATTERNS[(PATTERNS.indexOf(cur().bg.pattern || 'none') + 1) % PATTERNS.length]), 'bo');
+    mk('glass', icon('glass'), 'See-through board — the live screen stays visible behind it', cycleGlass, 'bo');
     psep('bo');
     mk('prev', icon('prev'), 'Previous page (PgUp)', () => pageStep(-1), 'mp');
     PB.label = pagebar.appendChild(el('div', 'pb-label mp'));
@@ -3057,6 +3106,8 @@
     const d = el('div', 'help');
     const sec = (t) => d.appendChild(el('h4', '', t));
     const line = (a, k) => { const r = el('div'); r.append(el('span', '', a), el('kbd', '', k)); d.appendChild(r); };
+    sec('Search');
+    line('Search for any command', ['/', 'Ctrl+K', hk('search')].filter(Boolean).join('  ·  '));
     sec('Anywhere in Windows (main modes)');
     line('Draw on the screen (on / off)', hk('draw')); line('Whiteboard', hk('board'));
     line('Zoom the screen', hk('zoom')); line('Live zoom', hk('liveZoom'));
@@ -3076,7 +3127,7 @@
     line('Clear the page · Blur', 'X · Shift+X'); line('Measure · Paint bucket · Protractor', 'M · F · G');
     line('Ruler · Hide ink · Magnifier', 'U · I · Z'); line('Hand (move around)', 'Space+drag  or  right-drag');
     line('Capture a region', 'S'); line('Back to the mouse cursor', 'C  or  Esc');
-    line('Colours: black blue red green yellow orange pink purple turquoise white', '1 2 3 4 5 6 7 8 9 0'); line('Menu of colours and tools', 'Right-click  or  the Menu key');
+    line(keyColorsChanged() ? 'Colours of the number keys' : 'Colours: black blue red green yellow orange pink purple turquoise white', '1 2 3 4 5 6 7 8 9 0'); line('Menu of colours and tools', 'Right-click  or  the Menu key');
     line('Thicker / thinner', 'Ctrl+wheel  or  [ ]');
     line('Bigger / smaller text · text colour while typing', 'Ctrl + / Ctrl − / Ctrl+wheel  ·  Ctrl+1…0');
     sec('Select tool');
@@ -3202,6 +3253,29 @@
     ['6', '#ff9500', 'Orange'], ['7', '#ff2d92', 'Pink'], ['8', '#af52de', 'Purple'], ['9', '#32d7e0', 'Turquoise'], ['0', '#ffffff', 'White'],
   ];
   const KEY_COLORS = Object.fromEntries(KEY_COLOR_LIST);
+  const FIRST_KEY_COLORS = KEY_COLOR_LIST.map((x) => x.slice());
+  // black or white, whichever can be read on the colour
+  function inkOn(c) {
+    const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(c);
+    return m && parseInt(m[1], 16) * 0.299 + parseInt(m[2], 16) * 0.587 + parseInt(m[3], 16) * 0.114 > 160 ? '#000' : '#fff';
+  }
+  function setKeyColors(list) {
+    KEY_COLOR_LIST.forEach((row, i) => {
+      const c = list[i], known = FIRST_KEY_COLORS.find((x) => x[1] === c);
+      row[1] = c; row[2] = known ? known[2] : c; KEY_COLORS[row[0]] = c;
+    });
+  }
+  const keyColorsChanged = () => KEY_COLOR_LIST.some((x, i) => x[1] !== FIRST_KEY_COLORS[i][1]);
+  // put a colour on a number key; a colour that is already on another key changes places, so none gets lost
+  function setKeyColor(k, c) {
+    const list = KEY_COLOR_LIST.map((x) => x[1]), i = KEY_COLOR_LIST.findIndex((x) => x[0] === k), was = list.indexOf(c);
+    if (i < 0) return;
+    if (was >= 0) list[was] = list[i];
+    list[i] = c;
+    setKeyColors(list); savePrefs();
+    toast(`Key ${k} now has this colour`, [], 2200, c);
+  }
+  function resetKeyColors() { setKeyColors(FIRST_KEY_COLORS.map((x) => x[1])); savePrefs(); toast('The number keys have their original colours again', [], 2200); }
   const KEY_TOOLS = { p: 'pen', h: 'hl', e: 'eraser', l: 'line', a: 'arrow', r: 'rect', o: 'ellipse', t: 'text', n: 'note', v: 'select', q: 'laser', d: 'spot', m: 'measure', f: 'bucket', g: 'protractor' };
 
   function onKey(e) {
@@ -3242,6 +3316,7 @@
         if (e.key === '+' || e.key === '=' || e.code === 'NumpadAdd') { textSize(1); e.preventDefault(); }
         else if (e.key === '-' || e.code === 'NumpadSubtract') { textSize(-1); e.preventDefault(); }
         else if (KEY_COLORS[dg]) { textColor(KEY_COLORS[dg]); e.preventDefault(); }
+        else if (e.code === 'KeyK') { MB.x.search(); e.preventDefault(); }
       }
       return;
     }
@@ -3254,6 +3329,7 @@
     let k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
     if (/^Key[A-Z]$/.test(e.code)) k = e.code.slice(3).toLowerCase();
     else if (/^Digit\d$/.test(e.code) && !e.shiftKey) k = e.code.slice(5);
+    else if (e.code === 'Slash') k = '/'; // a full stop on the Hebrew layout
 
     if (e.ctrlKey || e.metaKey) {
       switch (k) {
@@ -3265,8 +3341,9 @@
         case 'v': return; // the paste event does the work
         case 's': if (e.altKey) saveBoardFile(); else if (e.shiftKey) saveAllImages(); else saveImage(); break;
         case 'e': if (!e.shiftKey) return; exportPdf(false); break;
-        case 'a': S.tool = 'select'; S.mode = 'draw'; S.sel = new Set(cur().objects); refreshUI(); requestLive(); break;
+        case 'a': selectAll(); break;
         case 'd': duplicateSelection(); break;
+        case 'k': MB.x.search(); break;
         case 'p': printImage(e.shiftKey); break;
         case 'n': newPage(); break;
         case 'w': removePage(); break;
@@ -3307,6 +3384,7 @@
         else if (S.surface === 'screen' && !S.zoom) toast(BLUR_HINT);
         else setTool('blur');
         break;
+      case '/': MB.x.search(); break; // find any command by name
       case 'c': leaveToCursor(); break; // back to the mouse (Ink2Go: Cursor)
       case 's': startSnip('region'); break; // capture a region of the screen
       case 'w': toggleBoard(BOARD_BGS[0]); break;
@@ -3350,6 +3428,7 @@
   api.onCommand((name, arg) => {
     switch (name) {
       case 'draw': toggleDraw(); break;
+      case 'search': MB.x.search(); break;
       case 'zoom': startZoom(); break;
       case 'board': toggleBoard(); break;
       case 'snip': startSnip('region'); break;
@@ -3400,7 +3479,7 @@
   let lastPrefs = '';
   function savePrefs() {
     try {
-      const j = JSON.stringify({ color: S.color, fx: S.fx, sizes: S.sizes, shapeTool: S.shapeTool, tool: S.tool, fill: S.fill, assist: S.assist, mic: S.mic });
+      const j = JSON.stringify({ color: S.colors.pen, hlColor: S.colors.hl, keyColors: keyColorsChanged() ? KEY_COLOR_LIST.map((x) => x[1]) : undefined, fx: S.fx, sizes: S.sizes, shapeTool: S.shapeTool, tool: S.tool, fill: S.fill, assist: S.assist, mic: S.mic, touchDraw: !!S.touchDraw });
       if (j === lastPrefs) return; // unchanged: skip the disk write
       lastPrefs = j; localStorage.setItem('prefs', j);
     } catch { /* optional */ }
@@ -3409,12 +3488,14 @@
     try {
       const p = JSON.parse(localStorage.getItem('prefs') || 'null');
       if (!p) return;
-      if (typeof p.color === 'string') S.color = p.color;
+      if (typeof p.color === 'string') S.colors.pen = p.color;
+      if (typeof p.hlColor === 'string') S.colors.hl = p.hlColor;
+      if (Array.isArray(p.keyColors) && p.keyColors.length === KEY_COLOR_LIST.length && p.keyColors.every((c) => /^#[0-9a-f]{6}$/i.test(c))) setKeyColors(p.keyColors);
       if (typeof p.fx === 'string') S.fx = p.fx;
       if (p.sizes) Object.assign(S.sizes, p.sizes);
       if (SHAPES.includes(p.shapeTool)) S.shapeTool = p.shapeTool;
       if (typeof p.tool === 'string' && p.tool !== 'protractor') S.tool = p.tool;
-      S.fill = !!p.fill; S.assist = !!p.assist; S.mic = !!p.mic;
+      S.fill = !!p.fill; S.assist = !!p.assist; S.mic = !!p.mic; S.touchDraw = !!p.touchDraw;
     } catch { /* defaults */ }
   }
   setInterval(savePrefs, 4000);
@@ -3439,7 +3520,7 @@
     applyToolbarLayout();
     refreshUI();
     if (HK.failed.length) toast('Shortcuts already used by another program: ' + HK.failed.join(', '), [], 8000);
-    else toast(`MultiBoard is ready — ${hk('draw')} to draw, ${hk('zoom')} to zoom, F1 for all shortcuts`, [], 6000);
+    else toast(hk('search') ? `MultiBoard is ready — ${hk('draw')} to draw, ${hk('zoom')} to zoom, ${hk('search')} to find any command` : `MultiBoard is ready — ${hk('draw')} to draw, ${hk('zoom')} to zoom, F1 for all shortcuts`, [], 6000);
     if (S.cfg.general.mode === 'ask') MB.x.askMode(); else MB.x.maybeAskScreen();
     api.invoke('renderer-ready').catch(() => {});
   }
@@ -3454,6 +3535,29 @@
     isShape: (t) => SHAPES.includes(t), keyColors: KEY_COLOR_LIST, toolKey: (t) => (Object.keys(KEY_TOOLS).find((k) => KEY_TOOLS[k] === t) || '').toUpperCase(),
     setHK: (r) => { S.cfg = r.settings; HK = { hotkeys: r.settings.hotkeys, failed: r.failed, commands: HK.commands }; },
     getHK: () => HK,
+    // used by the command search (palette.js)
+    menuItems, inkOn, setKeyColor, resetKeyColors, keyColorsChanged,
+    cmd: {
+      SHAPES, SHAPE_NAMES, FX, FILTERS, BOARD_BGS, BG_NAMES, PATTERNS, PATTERN_NAMES,
+      commitEdit: () => { if (editing) commitText(); },
+      toggleDraw, setFx, setBoardBg, setPattern, cycleGlass, startCrop, imageOp, duplicateSelection, deleteSelection, reorderSelection, removePage, pageStep, pageTo, fitView, startTimerFor, selectAll,
+      pageCount: () => (S.surface === 'board' ? S.pages.length : S.spages.length),
+      zoomBy: (f) => zoomAt(W / 2, H / 2, f), zoomTo: (pct) => zoomAt(W / 2, H / 2, pct / 100 / cur().view.k),
+      setSize: (key, n) => { S.sizes[key] = clamp(Math.round(n), 1, 40); refreshUI(); requestLive(); toast(`${{ pen: 'Pen thickness', hl: 'Highlighter width', text: 'Text size' }[key]}: ${S.sizes[key]}`, [], 1800); },
+      // the picture a picture command is meant for: the selected one, the one in the editor, or the only one on the page
+      picture: () => {
+        const one = S.sel.size === 1 ? S.sel.values().next().value : null, all = cur().objects.filter((o) => o.t === 'image');
+        return one && one.t === 'image' ? one : S.editor ? editorImg() : all.length === 1 ? all[0] : null;
+      },
+      boardWith: async (fn) => { if (S.surface !== 'board') { await ensureBoardLoaded(); setSurface('board'); } fn(); },
+      newBoard: async () => { await ensureBoardLoaded(); if (S.editor) closeEditor(false); await createBoard(); },
+      switchBoard: async (id) => {
+        await ensureBoardLoaded();
+        if (S.editor) closeEditor(false);
+        if (id === S.boardId) setSurface('board'); else await openBoard(id);
+      },
+      editorToBoard: () => { closeEditor(true); toast('Added to your whiteboard as a page'); },
+    },
   };
 
   // ======================================================================
@@ -3623,6 +3727,85 @@
       S.mode = 'draw'; setTool('pen'); kd('KeyN', { ctrlKey: true }); // leave a second page and the round menu open for the screenshot
       ev('pointerdown', W / 2, H / 2, { button: 2, buttons: 2 }); ev('pointerup', W / 2, H / 2, { button: 2, buttons: 0 });
       refreshUI(); render(); drawLive();
+    } else if (stage === 'search') {
+      // the command search: finding (Hebrew, English, wrong keyboard, typing mistakes), numbers, running, its keys
+      document.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); await sleep(30);
+      closeModal(); closeFlyouts();
+      if (S.surface !== 'screen') setSurface('screen');
+      S.spages = [newScene()]; S.spage = 0; S.screen = S.spages[0]; S.mode = 'draw'; S.zoom = null; setTool('pen');
+      const ok = {}, F = MB.x.search.test, want = {
+        'טיימר': 'Break timer', 'yhhnr': 'Break timer', 'timer': 'Break timer', 'פקמ': 'Pen', 'timr': 'Break timer', 'טימר': 'Break timer', 'שעון': 'Break timer',
+        'עט': 'Pen', 'מרקר': 'Highlighter', 'marker': 'Highlighter', 'צילום אזור': 'Capture region / shape', 'screenshot': 'Capture region / shape', 'snip': 'Capture region / shape',
+        'הקלטה': 'Record the screen', 'להקליט': 'Record the screen', 'pdf': 'This page as PDF…', 'הדפסה': 'Print…', 'הדפס': 'Print…', 'print': 'Print…', 'הגדרות': 'Settings…', 'שפה': 'Settings: General', 'קיצורים': 'Shortcuts & help',
+        'זרקור': 'Spotlight', 'לייזר': 'Laser pointer', 'כחול': 'Blue', 'blue': 'Blue', 'משולש': 'Triangle', 'חץ': 'Arrow', 'רקע רשת': 'Background: grid', 'משבצות': 'Background: grid', 'צירים': 'Background: x / y axes',
+        'עמוד חדש': 'New page', 'דף חדש': 'New page', 'new page': 'New page', 'סרגל': 'Ruler (straight edge)', 'מצלמה': 'Webcam bubble', 'זום': 'Zoom the screen', 'zoom': 'Zoom the screen', 'חיתוך': 'Crop', 'crop': 'Crop',
+        'מחק': 'Eraser', 'ביטול': 'Undo', 'undo': 'Undo', 'ctrl+s': 'Save image…', 'e': 'Eraser', 'timer 15': 'Break timer: 15 min', 'טיימר 5': 'Break timer: 5 min', 'yhhnr 5': 'Break timer: 5 min', '15': 'Break timer: 15 min', 'עובי 8': 'Pen thickness: 8', '#ff8800': 'Pen colour: #ff8800', 'גודל טקסט 12': 'Text size: 12',
+        'שמירת תמונה': 'Save image…', 'שמירה תמונה': 'Save image…', 'לוחות': 'All whiteboards…', 'יציאה': 'Quit', 'מסך מלא': 'Capture full screen', 'ocr': 'Read text from the screen (OCR)', 'זכוכית': 'Magnifier', 'פתק': 'Sticky note', 'טשטוש': 'Blur / pixelate area',
+      };
+      info.wrong = {};
+      const t0 = performance.now();
+      for (const [q, label] of Object.entries(want)) { const r = F(q); if (r[0] !== label) info.wrong[q] = r.slice(0, 4); }
+      info.msPerSearch = +((performance.now() - t0) / Object.keys(want).length).toFixed(2);
+      ok.finds = !Object.keys(info.wrong).length;
+      ok.nothing = F('qqzzxxjj').length === 0;
+      const all = MB.x.search.all(); info.count = all.items.length; info.unusedWords = all.unused; info.untranslated = all.untranslated;
+      ok.wordsUsed = !all.unused.length; ok.translated = !all.untranslated.length;
+      const key = (k, o) => (document.querySelector('#cmdk input') || document).dispatchEvent(new KeyboardEvent('keydown', Object.assign({ key: k, code: k, bubbles: true, cancelable: true }, o || {})));
+      const type = (t) => { const i = document.querySelector('#cmdk input'); i.value = t; i.dispatchEvent(new Event('input')); };
+      const isOpen = () => !!document.getElementById('cmdk'), sel = () => document.querySelector('#cmdk .sel');
+      key('.', { code: 'Slash' }); ok.slash = isOpen() && document.activeElement === document.querySelector('#cmdk input'); // the / key on a Hebrew layout
+      ok.listsAll = document.querySelectorAll('#cmdk .row').length > 120;
+      key('p', { code: 'KeyP' }); ok.noLeak = S.tool === 'pen' && isOpen();
+      key('ArrowDown'); key('ArrowDown'); ok.down = sel() === document.querySelectorAll('#cmdk .row')[2];
+      key('ArrowUp'); ok.up = sel() === document.querySelectorAll('#cmdk .row')[1];
+      key('End', { key: 'PageDown' }); ok.pageDown = [...document.querySelectorAll('#cmdk .row')].indexOf(sel()) > 5;
+      { const l = document.querySelector('.cmdk-list').getBoundingClientRect(), r = sel().getBoundingClientRect(); ok.inView = r.top >= l.top - 1 && r.bottom <= l.bottom + 1; }
+      key('Escape'); ok.esc = !isOpen() && S.mode === 'draw';
+      key('k', { code: 'KeyK', ctrlKey: true }); type('אליפסה'); key('Enter'); await sleep(30); ok.runTool = !isOpen() && S.tool === 'ellipse';
+      key('k', { code: 'KeyK', ctrlKey: true }); ok.recent = document.querySelector('#cmdk .row').textContent.includes(MB_I18N.translate('Ellipse')) || document.querySelector('#cmdk .row').textContent.includes('Ellipse');
+      type('עובי 12'); key('Enter'); await sleep(30); ok.runNumber = S.sizes.pen === 12; S.sizes.pen = 4;
+      MB.x.search(); type('timer 7'); key('Enter'); await sleep(30); ok.runTimer = !!S.timer && Math.abs(S.timer.end - Date.now() - 7 * 60000) < 2000;
+      MB.x.search(); ok.notOverTimer = !isOpen(); closeTimer();
+      setTool('text'); startText(300, 300, false); editing.el.textContent = 'abc'; key('k', { code: 'KeyK', ctrlKey: true });
+      ok.keepsText = !editing && cur().objects.length === 1 && isOpen(); key('Escape');
+      setTool('pen'); MB.x.search(); type('צורות מלאות'); { const f = S.fill; key('Enter'); await sleep(60); ok.toggle = S.fill !== f && [...document.querySelectorAll('.toast')].some((x) => /: (on|פעיל|off|כבוי)$/.test(x.textContent)); S.fill = f; }
+      // from mouse mode: the search takes the keyboard, and gives it back to the program underneath when it closes
+      setMode('cursor'); MB.x.search(); ok.catchesKeys = document.body.classList.contains('interactive'); key('Escape'); ok.passesAgain = !document.body.classList.contains('interactive');
+      MB.x.search(); type('כחול'); key('Enter'); await sleep(150); ok.colourDraws = S.mode === 'draw' && S.color === '#0a84ff';
+      MB.x.search(); document.getElementById('cmdk').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); ok.clickOutside = !isOpen();
+      // whiteboards by name, and a picture command
+      const boards = async () => (await api.invoke('boards-list')).length, until = async (f) => { for (let i = 0; i < 60 && !f(); i++) await sleep(50); return !!f(); };
+      MB.x.search(); type('לוח חדש'); key('Enter'); await until(() => S.surface === 'board'); const firstId = S.boardId, n1 = await boards();
+      cur().objects.push({ t: 'text', x: 50, y: 50, text: 'first', color: '#000000', fs: 30 }); S.boardName = 'מתמטיקה כיתה ח';
+      MB.x.search(); type('new whiteboard'); key('Enter'); ok.newBoard = await until(() => S.boardId !== firstId && S.surface === 'board') && (await sleep(200), await boards()) === n1 + 1;
+      MB.x.search(); await sleep(250); type('מתמטיקה'); ok.boardFound = sel().textContent.includes('מתמטיקה כיתה ח'); key('Enter');
+      ok.boardOpened = await until(() => S.boardId === firstId) && await until(() => cur().objects.some((o) => o.text === 'first'));
+      { const c = document.createElement('canvas'); c.width = 40; c.height = 30; const x = c.getContext('2d'); x.fillStyle = '#f00'; x.fillRect(0, 0, 40, 30); cur().objects.push({ t: 'image', x: 300, y: 300, w: 40, h: 30, src: c.toDataURL() }); render(); await sleep(150);
+        MB.x.search(); type('שחור לבן'); key('Enter'); ok.pictureCommand = await until(() => { const o = cur().objects.find((z) => z.t === 'image'); return o && o.src !== c.toDataURL(); }); }
+      MB.x.search(); type('רקע שורות'); key('Enter'); ok.boardPattern = await until(() => cur().bg.pattern === 'lines');
+      setSurface('screen'); setMode('draw');
+      // the highlighter has its own colour; the number keys can be changed
+      setTool('pen'); setColor('#000000'); setTool('hl'); setColor('#ffd60a'); setTool('pen'); ok.penKeeps = S.color === '#000000'; setTool('hl'); ok.hlKeeps = S.color === '#ffd60a';
+      setTool('pen'); setKeyColor('3', '#123456'); document.dispatchEvent(new KeyboardEvent('keydown', { key: '3', code: 'Digit3', bubbles: true })); ok.keyColour = S.color === '#123456';
+      setKeyColor('1', '#0a84ff'); ok.keySwap = KEY_COLORS['1'] === '#0a84ff' && KEY_COLORS['2'] === '#000000';
+      savePrefs(); resetKeyColors(); ok.keyReset = KEY_COLORS['3'] === '#ff3b30' && !keyColorsChanged();
+      setKeyColor('3', '#123456'); savePrefs(); resetKeyColors(); savePrefs();
+      B.color.click(); ok.colourMenu = document.querySelectorAll('.flyout:not([hidden]) .keychips .sw').length === 10; { const f = document.querySelector('.flyout:not([hidden])'); f.querySelector('.keyrow .row').click(); setColor('#5e5ce6'); f.querySelectorAll('.keychips .sw')[6].click(); ok.colourMenuSets = KEY_COLORS['7'] === '#5e5ce6'; resetKeyColors(); savePrefs(); f.querySelector('.keyrow .row').click(); const r = f.getBoundingClientRect(); ok.colourMenuFits = f.scrollHeight <= f.clientHeight && r.bottom <= H && r.top >= 0 && !f.querySelector('.keychips').hidden; } closeFlyouts();
+      document.querySelectorAll('.toast').forEach((t) => t.remove());
+      info.ok = ok; info.failed = Object.keys(ok).filter((k) => !ok[k]);
+      refreshUI(); render(); drawLive();
+      MB.x.search(); await sleep(150); type('צילום');
+    } else if (stage === 'firstboard') {
+      // not part of the usual run: needs a data folder that already has a whiteboard ( --stages=firstboard )
+      closeModal();
+      const list = await api.invoke('boards-list'), last = list.sort((a, b) => b.updated - a.updated)[0];
+      toggleBoard(BOARD_BGS[1]); await sleep(500);
+      info.ok = { hadBoard: !!last, sameBoard: !!last && S.boardId === last.id, black: cur().bg.color === BOARD_BGS[1], content: cur().objects.length > 0 };
+      info.failed = Object.keys(info.ok).filter((k) => !info.ok[k]);
+    } else if (stage === 'searchall') {
+      if (document.getElementById('cmdk')) MB.x.search();
+      MB.x.search(); await sleep(150);
+      info.rows = document.querySelectorAll('#cmdk .row').length;
     } else if (stage === 'newtools') {
       closeModal(); closeFlyouts();
       if (S.surface !== 'board') toggleBoard();
@@ -3714,7 +3897,7 @@
       editing.el.textContent = 'Rainbow שלום'; commitText();
       setFx(''); S.sizes.pen = 4;
       setTool('hl'); setColor('#ffd60a'); drag([[160, 520], [400, 522], [680, 518]]);
-      setColor('#34c759'); setTool('arrow'); drag([[760, 140], [960, 260]]);
+      setTool('arrow'); setColor('#34c759'); drag([[760, 140], [960, 260]]);
       setColor('#ff3b30'); setTool('stamp'); ev('pointerdown', 200, 600); ev('pointerup', 200, 600);
       setTool('spot'); S.mouse.x = 1300; S.mouse.y = 500;
       refreshUI(); render(); drawLive();

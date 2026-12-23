@@ -78,7 +78,7 @@
       // half a step round, so a colour sits between two tools instead of right behind one
       const b = place(m, R_COLORS, i, all.length, 30, 'rc' + (c === S.color ? ' active' : ''), name, keyTag(k), () => { close(); A.setColor(c); }, 0.5);
       b.style.background = c;
-      b.style.color = ['#ffffff', '#ffd60a', '#32d7e0'].includes(c) ? '#000' : '#fff';
+      b.style.color = A.inkOn(c);
     });
 
     // actions

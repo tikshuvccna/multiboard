@@ -24,6 +24,7 @@ const COMMANDS = {
   zoom: ['Zoom the screen', 'zoom', 'Shift+Alt+M'],
   liveZoom: ['Live zoom (the screen keeps moving)', 'livezoom', 'Shift+Alt+L'],
   board: ['Whiteboard (on / off)', 'board', 'Shift+Alt+B'],
+  search: ['Search for any command', 'search', 'Shift+Alt+Space'],
   toolbar: ['Show / hide the toolbar', 'toolbar', 'F6'],
   whiteboard: ['White board', 'whiteboard', ''],
   blackboard: ['Black board', 'blackboard', ''],
@@ -324,7 +325,8 @@ function runSelfTest() {
     const results = {};
     try {
       await delay(900);
-      for (const stage of ['screen', 'flyout', 'board', 'select', 'shapes', 'tools', 'palette', 'settings', 'hbar', 'newtools', 'menus', 'menus2', 'dialogs', 'mirror', 'keys']) {
+      const only = ((process.argv.find((a) => a.startsWith('--stages=')) || '').split('=')[1] || '').split(',').filter(Boolean);
+      for (const stage of only.length ? only : ['screen', 'flyout', 'board', 'select', 'shapes', 'tools', 'palette', 'settings', 'hbar', 'newtools', 'menus', 'menus2', 'dialogs', 'mirror', 'keys', 'search', 'searchall']) {
         results[stage] = await win.webContents.executeJavaScript(`MB.selfTest(${JSON.stringify(stage)})`);
         await delay(450);
         const img = await win.webContents.capturePage();
@@ -350,6 +352,7 @@ function createTray() {
     item('Draw on screen', () => send('draw'), hk.draw),
     item('Zoom', () => send('zoom'), hk.zoom),
     item('Whiteboard', () => send('board'), hk.board),
+    item('Search for any command…', () => send('search'), hk.search),
     { type: 'separator' },
     item('Capture region', () => send('snip'), hk.snip),
     item('Capture full screen', () => send('capture-full'), hk.captureFull),

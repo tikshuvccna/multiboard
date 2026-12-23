@@ -140,6 +140,36 @@ body.hide-all > * { visibility: hidden !important; }
 .radial .rdot { width: 32px; height: 32px; display: flex; align-items: center; justify-content: center; }
 .radial .rdot i { display: block; border-radius: 50%; border: 1px solid rgba(255, 255, 255, .5); }
 
+/* ---------- command search ---------- */
+#cmdk { position: fixed; inset: 0; z-index: 88; background: rgba(0, 0, 0, .3); }
+.cmdk-box {
+  position: absolute; left: 50%; top: 11vh; transform: translateX(-50%); width: min(620px, calc(100vw - 24px)); max-height: min(600px, 78vh);
+  display: flex; flex-direction: column; border-radius: 14px; overflow: hidden;
+  background: #1c1d22; border: 1px solid rgba(255, 255, 255, .17); box-shadow: 0 20px 60px rgba(0, 0, 0, .6);
+}
+.cmdk-head { display: flex; align-items: center; gap: 11px; padding: 13px 16px; border-bottom: 1px solid rgba(255, 255, 255, .12); }
+.cmdk-head svg { width: 22px; height: 22px; flex: none; fill: none; stroke: #5ab0ff; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.cmdk-head input { flex: 1; min-width: 0; padding: 0; border: 0; outline: none; background: none; color: #fff; font: 17px "Segoe UI", Arial, sans-serif; user-select: text; }
+.cmdk-head input::placeholder { color: rgba(255, 255, 255, .5); }
+.cmdk-list { flex: 1; min-height: 60px; overflow-y: auto; padding: 6px; }
+.cmdk-list .row { min-height: 36px; gap: 11px; }
+.cmdk-list .row:hover { background: none; }
+.cmdk-list .row.sel { background: rgba(10, 132, 255, .36); }
+.cmdk-list .row svg { flex: none; }
+.cmdk-label { overflow: hidden; text-overflow: ellipsis; }
+.cmdk-label b { color: #7cc4ff; font-weight: 600; }
+.cmdk-group { flex: none; color: rgba(255, 255, 255, .55); font-size: 11.5px; }
+.cmdk-check { color: #5ab0ff; font-weight: 600; }
+.cmdk-chip { flex: none; width: 18px; height: 18px; margin: 0 1px; border-radius: 50%; border: 2px solid rgba(255, 255, 255, .45); }
+#cmdk kbd { padding: 1px 7px; border-radius: 5px; border: 1px solid rgba(255, 255, 255, .2); background: rgba(255, 255, 255, .07); color: #ffd60a; font: 11.5px Consolas, monospace; white-space: nowrap; }
+.cmdk-list kbd { flex: none; }
+.cmdk-none { padding: 26px 16px; text-align: center; color: rgba(255, 255, 255, .65); }
+.cmdk-foot { display: flex; align-items: center; gap: 7px; padding: 8px 14px; border-top: 1px solid rgba(255, 255, 255, .12); color: rgba(255, 255, 255, .6); font-size: 11.5px; }
+.cmdk-foot span { margin-inline-end: 9px; }
+.cmdk-foot .cmdk-tip { margin-inline: auto 0; }
+.keychips { display: grid; grid-template-columns: repeat(5, 26px); gap: 7px; padding: 4px 9px 7px; }
+.keychips[hidden] { display: none; }
+
 /* ---------- toasts ---------- */
 #toasts { position: fixed; left: 50%; top: 22px; transform: translateX(-50%); z-index: 80; display: flex; flex-direction: column; gap: 8px; align-items: center; }
 .toast {
@@ -406,12 +436,14 @@ input.hk { width: 170px; text-align: center; font-family: Consolas, monospace !i
 .dtbar { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 
 /* Hebrew: menus, dialogs and messages read right to left; the toolbar and the drawing keep their place */
-html.rtl .flyout, html.rtl #toasts, html.rtl #modal, html.rtl #lzbar, html.rtl .snipbar, html.rtl .ctxmenu, html.rtl #timer, html.rtl #editorbar { direction: rtl; }
+html.rtl .flyout, html.rtl #cmdk, html.rtl #toasts, html.rtl #modal, html.rtl #lzbar, html.rtl .snipbar, html.rtl .ctxmenu, html.rtl #timer, html.rtl #editorbar { direction: rtl; }
 html.rtl kbd, html.rtl .hint, html.rtl .check, html.rtl input[type="text"].hk, html.rtl .formrow input.wide[type="text"] { direction: ltr; unicode-bidi: isolate; text-align: left; }
 html.rtl .dtbox textarea, .dtbox textarea { unicode-bidi: plaintext; text-align: start; }
 .bname { unicode-bidi: plaintext; }
 html.rtl .modal-panel, html.rtl .modecard, html.rtl .wincard, html.rtl #modalBody { text-align: start; }
 html.rtl .flyout .row { text-align: right; }
+/* keys and check marks are left-to-right themselves, so their "start" is the other side: push them to the far edge by hand */
+html.rtl .row .hint, html.rtl .row .check { margin: 0 auto 0 0; padding: 0 18px 0 0; }
 html.rtl .set-tabs button { border-left: 0; border-right: 3px solid transparent; border-radius: 7px 0 0 7px; text-align: right; }
 html.rtl .set-tabs button.active { border-left-color: transparent; border-right-color: #0a84ff; }
 html.rtl .set-panes { padding-right: 0; padding-left: 6px; }
