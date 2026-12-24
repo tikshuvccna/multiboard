@@ -66,8 +66,10 @@
     runMode: 'full',
     quiet: false,
     cfg: {
-      general: { mode: 'full', liteToolbar: true, toolbar: { orient: 'v', dock: 'float', mini: false } },
+      general: { mode: 'full', liteToolbar: true, theme: 'dark', toolMark: true, toolbar: { orient: 'v', dock: 'float', mini: false } },
       capture: { output: 'ask', cursor: false, alwaysCopy: true, darken: true, delay: 0, sound: false, loupe: true, loupeZoom: 8, loupeGrid: true },
+      zoom: { level: 2, animate: true, smooth: true, keys: true },
+      board: { map: true, wheel: 'zoom', hint: true },
       file: { format: 'png', jpegQuality: 92, webpQuality: 90, autoSave: false },
     },
     stampN: 1,
@@ -138,7 +140,7 @@
     requestAnimationFrame(() => { renderQueued = false; flushRender(); });
   }
   function requestRender() { wantFull = true; queueRender(); }
-  function requestView() { dropMoveLayer(); wantView = true; queueRender(); }
+  function requestView(keepLayer) { if (!keepLayer) dropMoveLayer(); wantView = true; queueRender(); }
   // is there so much ink that painting all of it takes longer than a frame? (glow counts more)
   function heavy(objs) {
     let n = 0;
@@ -190,7 +192,7 @@
     const c = document.createElement('canvas'); c.width = x1 - x0; c.height = y1 - y0;
     const mine = new Set(g.curr);
     MB.renderScene(c.getContext('2d'), { objects: sc.objects.filter((o) => mine.has(o)), bg: null }, { dpr, view: { x: v.x - x0 / dpr, y: v.y - y0 / dpr, k: v.k } });
-    g.layer = { c, x: x0, y: y0 };
+    g.layer = { c, x: x0, y: y0, vx: v.x, vy: v.y, dx: g.dx || 0, dy: g.dy || 0 }; // the view may move under it (autoPan)
     render();
   }
   function dropMoveLayer() {
@@ -225,13 +227,13 @@
     const blur = sc.objects.some((o) => o.t === 'blur'); // blur reads the pixels around it, so parts of it cannot be redone alone
     if (moved) {
       const ix = Math.round(dx), iy = Math.round(dy);
-      if (blur || dirtyBox || appended.length || Math.abs(dx - ix) > 0.02 || Math.abs(dy - iy) > 0.02 || Math.abs(ix) > cw * 0.7 || Math.abs(iy) > ch * 0.7) return false;
+      if (blur || appended.length || Math.abs(dx - ix) > 0.02 || Math.abs(dy - iy) > 0.02 || Math.abs(ix) > cw * 0.7 || Math.abs(iy) > ch * 0.7) return false;
       ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1;
       ctx.globalCompositeOperation = 'copy'; ctx.drawImage(main, ix, iy); ctx.globalCompositeOperation = 'source-over';
       if (ix) MB.renderScene(ctx, sc, { ...opt, clip: ix > 0 ? [0, 0, ix, ch] : [cw + ix, 0, cw, ch] });
       if (iy) MB.renderScene(ctx, sc, { ...opt, clip: iy > 0 ? [0, 0, cw, iy] : [0, ch + iy, cw, ch] });
       shown.x = v.x; shown.y = v.y;
-      return true;
+      if (!dirtyBox) return true;
     }
     if (dirtyBox && appended.length) { requestDirty(paintBoxes(appended)); appended = []; } // new objects are painted with the area
     if (dirtyBox) {
@@ -252,7 +254,7 @@
     if (renderPart() || (wantZoom && !wantFull && !dirtyBox && !appended.length && stretchPicture())) { wantView = wantZoom = false; dirtyBox = null; appended = []; } else render();
     liveQueued = false; drawLive(); // same frame: the selection frame never lags behind the objects
   }
-  MB.onImageLoad = requestRender;
+  MB.onImageLoad = () => { requestRender(); if (MB.nav) MB.nav.changed(); };
 
   let liveQueued = false;
   function requestLive() {
@@ -281,7 +283,10 @@
     let again = false;
 
     // in-progress object, in world space
-    if (G && G.layer) lctx.drawImage(G.layer.c, Math.round(G.layer.x + G.dx * dpr * v.k), Math.round(G.layer.y + G.dy * dpr * v.k));
+    if (G && G.layer) {
+      const l = G.layer;
+      lctx.drawImage(l.c, Math.round(l.x + (v.x - l.vx) * dpr + (G.dx - l.dx) * dpr * v.k), Math.round(l.y + (v.y - l.vy) * dpr + (G.dy - l.dy) * dpr * v.k));
+    }
     lctx.setTransform(dpr * v.k, 0, 0, dpr * v.k, dpr * v.x, dpr * v.y);
     if (G && G.type === 'stroke') {
       if (G.fx) MB.drawObj(lctx, { t: 'stroke', pts: G.pts, color: G.color, size: G.size, hl: G.hl, pr: G.pr, fx: G.fx, hue: G.hue });
@@ -344,6 +349,8 @@
     }
     if (MB.x) MB.x.drawLive(lctx, v);
     updateSelbar(v);
+    if (editing) placeEditor();
+    if (MB.nav) MB.nav.viewed(); // the small map of the whiteboard (boardnav.js)
     if (again) requestLive();
   }
 
@@ -424,7 +431,7 @@
     const x = S.mouse.x, y = S.mouse.y;
     lctx.strokeStyle = 'rgba(255,214,10,.9)'; lctx.lineWidth = 1;
     lctx.beginPath(); lctx.moveTo(x + 0.5, 0); lctx.lineTo(x + 0.5, H); lctx.moveTo(0, y + 0.5); lctx.lineTo(W, y + 0.5); lctx.stroke();
-    labelAt(`${Math.round(x * dpr)}, ${Math.round(y * dpr)}`, x + 12, y + 12);
+    labelAt(`${Math.round(x * dpr)}, ${Math.round(y * dpr)}`, x + 14, y + (S.cfg.general.toolMark ? 34 : 12));
   }
   function labelAt(text, x, y) {
     lctx.font = '13px "Segoe UI", Arial';
@@ -511,7 +518,16 @@
       const list = (await api.invoke('boards-list')).sort((a, b) => b.updated - a.updated);
       if (list.length) {
         const json = await api.invoke('board-read', list[0].id);
-        if (json) { loadBoard(json); S.boardId = list[0].id; S.boardName = list[0].name || 'Board'; }
+        if (json) {
+          const early = S.pages.flatMap((p) => p.objects); // drawn while the board was still on its way from the disk
+          loadBoard(json); S.boardId = list[0].id; S.boardName = list[0].name || 'Board';
+          if (early.length) {
+            const p = S.pages[S.page], v = p.view, s = 1 / v.k; // it stays where it was drawn on the screen
+            p.undo.push(p.objects.slice());
+            p.objects.push(...early.map((o) => MB.transform(MB.transform(o, { dx: -v.x, dy: -v.y }), { type: 'scale', ax: 0, ay: 0, ang: 0, sx: s, sy: s })));
+            scheduleSave();
+          }
+        }
       }
       if (!S.boardId) { S.boardId = newBoardId(); S.boardName = 'Board 1'; }
     } catch { if (!S.boardId) S.boardId = newBoardId(); }
@@ -555,9 +571,10 @@
     return c.toDataURL('image/jpeg', 0.7);
   }
   let saveFailedAt = 0, lastSave = { id: '', name: '', json: '' };
-  async function flushSave() {
+  async function flushSave(byItself) {
     clearTimeout(saveTimer); saveTimer = 0;
-    if (editing) commitText();
+    if (editing && byItself !== true) commitText(); // a save by the timer never closes a text that is being typed
+    unsaved = false;
     if (!S.boardId) return;
     const id = S.boardId, name = S.boardName;
     let pics = S.pages.flatMap((p) => p.objects.filter((o) => o.t === 'image').map((o) => o.src));
@@ -579,15 +596,18 @@
   // A failed background save stays "dirty": tell the user once, and keep retrying
   function saveFailed(err) {
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => flushSave().catch(saveFailed), 8000);
+    saveTimer = setTimeout(() => flushSave(true).catch(saveFailed), 8000);
     if (Date.now() - saveFailedAt > 30000) {
       toast('Could not save this board: ' + ((err && err.message) || err) + ' — your changes are kept and it will retry', [{ label: 'Retry now', fn: () => flushSave().catch(saveFailed) }, { label: 'Save project…', fn: () => saveBoardFile() }], 9000);
     }
     saveFailedAt = Date.now();
   }
-  function scheduleSave() {
+  // viewOnly: the page was only moved or zoomed. That can wait longer, so that writing a big board never disturbs the movement
+  let unsaved = false;
+  function scheduleSave(viewOnly) {
+    if (viewOnly !== true) { unsaved = true; if (MB.nav) MB.nav.changed(); }
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => flushSave().catch(saveFailed), 1200);
+    saveTimer = setTimeout(() => flushSave(true).catch(saveFailed), unsaved ? 1200 : 4000);
   }
   // used by the main process before quitting and by anything that reloads the window
   MB.flushNow = async () => { if (editing) commitText(); await flushSave(); };
@@ -1043,31 +1063,30 @@
     d.contentEditable = 'plaintext-only';
     d.dir = 'auto';
     d.spellcheck = false;
-    d.style.left = x * v.k + v.x + 'px';
-    d.style.top = y * v.k + v.y + 'px';
-    d.style.fontSize = fs * v.k + 'px';
     d.style.color = color;
-    if (noteCol) {
-      const pad = 12 * (nw / MB.NOTE_W);
-      d.style.width = nw * v.k + 'px';
-      d.style.minHeight = nw * v.k + 'px';
-      d.style.padding = pad * v.k + 'px';
-      d.style.background = noteCol;
-    }
-    if (existing) {
-      d.textContent = existing.text;
-      if (existing.rot) {
-        const c = MB.center(existing);
-        d.style.transformOrigin = `${(c[0] - existing.x) * v.k}px ${(c[1] - existing.y) * v.k}px`;
-        d.style.transform = `rotate(${existing.rot}rad)`;
-      }
-    }
-    document.body.appendChild(d);
+    if (noteCol) d.style.background = noteCol;
+    if (existing) d.textContent = existing.text;
     editing = { el: d, x, y, fs, color, note: noteCol, nw, existing };
+    placeEditor();
+    document.body.appendChild(d);
     d.addEventListener('blur', () => setTimeout(() => { if (editing && editing.el === d) commitText(); }, 0));
     d.addEventListener('wheel', (e) => { if (e.ctrlKey) { e.preventDefault(); e.stopPropagation(); textSize(e.deltaY < 0 ? 1 : -1); } }, { passive: false });
     d.focus();
     if (existing) { document.getSelection().selectAllChildren(d); requestRender(); }
+  }
+  // the text being typed stays at its place on the page when the page is moved or zoomed
+  function placeEditor() {
+    const e = editing, v = cur().view, at = `${v.x} ${v.y} ${v.k}`;
+    if (e.at === at) return;
+    e.at = at;
+    const st = e.el.style;
+    st.left = e.x * v.k + v.x + 'px'; st.top = e.y * v.k + v.y + 'px'; st.fontSize = e.fs * v.k + 'px';
+    if (e.note) { st.width = st.minHeight = e.nw * v.k + 'px'; st.padding = 12 * (e.nw / MB.NOTE_W) * v.k + 'px'; }
+    if (e.existing && e.existing.rot) {
+      const c = MB.center(e.existing);
+      st.transformOrigin = `${(c[0] - e.x) * v.k}px ${(c[1] - e.y) * v.k}px`;
+      st.transform = `rotate(${e.existing.rot}rad)`;
+    }
   }
   function textSize(dir) {
     if (!editing) return;
@@ -1125,8 +1144,10 @@
 
   function onDown(e) {
     S.mouse.x = e.clientX; S.mouse.y = e.clientY;
+    stopGlide();
+    if (S.zoom && S.zoom.closing) { exitZoom(); return; }
     if (S.zoom && S.zoom.nav) {
-      if (e.button === 0) { S.zoom.nav = false; refreshUI(); } else if (e.button === 2) exitZoom();
+      if (e.button === 0) { S.zoom.nav = false; refreshUI(); } else if (e.button === 2) leaveZoom();
       return;
     }
     closeFlyouts();
@@ -1149,7 +1170,7 @@
     if (e.button === 2 && S.ruler.on && rulerHit(sx, sy)) { rulerMenu(sx, sy); return; }
     if (!penEraser && (e.button === 1 || e.button === 2 || S.space || (S.tool === 'pan' && e.button === 0))) {
       G = { type: 'pan', id: e.pointerId, sx, sy, vx: v.x, vy: v.y, moved: false, btn: e.button };
-      live.style.cursor = 'grabbing';
+      showPointer();
       return;
     }
     if (e.button !== 0 && !penEraser) return;
@@ -1162,8 +1183,7 @@
     }
     let viaMod = false;
     if (tool === 'pen' && !snap) {
-      // ZoomIt-style modifiers
-      const mod = e.ctrlKey && e.shiftKey ? 'arrow' : e.shiftKey ? 'line' : e.ctrlKey ? 'rect' : S.tab ? 'ellipse' : null;
+      const mod = penShape(e);
       if (mod) { tool = mod; viaMod = true; }
     }
     S.measure = null;
@@ -1237,13 +1257,46 @@
       }
     }
     if (G) G.id = e.pointerId;
+    if (S.tool !== 'select') showPointer();
     requestLive();
+  }
+
+  // ---- the pointer ------------------------------------------------------------
+  let cursorNow = '';
+  function setCursor(c) { if (c !== cursorNow) { cursorNow = c; live.style.cursor = c; } }
+  // while the pen is chosen, a held key draws a shape (as in ZoomIt)
+  const penShape = (e) => (e.ctrlKey && e.shiftKey ? 'arrow' : e.shiftKey ? 'line' : e.ctrlKey ? 'rect' : S.tab ? 'ellipse' : null);
+  let heldShape = null, heldTimer = 0;
+  function noteHeld(e) {
+    const h = S.tool === 'pen' && !e.altKey ? penShape(e) : null;
+    if (h === heldShape) return;
+    heldShape = h; clearTimeout(heldTimer);
+    if (h) heldTimer = setTimeout(showPointer, 120); else showPointer(); // Ctrl+Z and the like are too quick to show anything
+  }
+  const NEUTRAL = ['blur', 'measure', 'protractor', 'crop'];
+  function showPointer() {
+    const t = S.tool, rich = ['rainbow', 'neon'].includes(S.fx);
+    if (S.zoom && S.zoom.nav) return setCursor('zoom-in');
+    if (G && G.type === 'pan') return setCursor('grabbing');
+    if (S.space || t === 'pan') return setCursor('grab');
+    if (t === 'select') return setCursor('default');
+    if (t === 'laser' || t === 'spot') return setCursor('none'); // these two are a pointer themselves
+    if (!S.cfg.general.toolMark) return setCursor(t === 'text' ? 'text' : t === 'eraser' ? 'none' : 'crosshair');
+    const tool = G && G.type === 'shape' ? G.kind : (!G && t === 'pen' && heldShape) || t;
+    const m = { tool, icon: ICONS[tool], color: S.color, filled: S.fill && MB.BOX.has(tool), rainbow: rich && (tool === 'pen' || SHAPES.includes(tool)), n: S.stampN, glyph: S.glyph };
+    if (tool === 'eraser') Object.assign(m, { color: '#ff7a9c', solid: '#ffc2d1', edge: '#8f2342', halo: '#fff' });
+    else if (tool === 'note') Object.assign(m, { color: '#ffd84d', solid: '#ffe680', edge: '#5c4700', halo: '#fff' });
+    else {
+      if (NEUTRAL.includes(tool)) m.color = '#ffffff';
+      m.halo = inkOn(m.color);
+    }
+    setCursor(MB.pointerFor(m));
   }
 
   function hoverCursor(sx, sy) {
     const h = handleHit(sx, sy);
     const [x, y] = toWorld(sx, sy);
-    live.style.cursor = h ? (h.rot ? 'grab' : resizeCursor(h)) : topHit(x, y) || inFrame(x, y) ? 'move' : 'default';
+    setCursor(h ? (h.rot ? 'grab' : resizeCursor(h)) : topHit(x, y) || inFrame(x, y) ? 'move' : 'default');
   }
 
   const snapPx = (n) => Math.round(n * dpr) / dpr;
@@ -1252,12 +1305,15 @@
     if (touches.has(e.pointerId)) { touchMove(e); return; }
     if (S.zoom && S.zoom.nav) { zoomNav(); return; }
     if (!G) {
-      if (S.tool === 'select') hoverCursor(e.clientX, e.clientY);
-      else if (['eraser', 'laser', 'spot', 'measure'].includes(S.tool)) requestLive();
+      if (S.ruler.on && !S.space && S.tool !== 'pan' && (rulerHit(e.clientX, e.clientY) || {}).part === 'body') setCursor('move'); // a press here moves the ruler
+      else if (S.tool === 'select') hoverCursor(e.clientX, e.clientY);
+      else { noteHeld(e); if (!heldShape) showPointer(); }
+      if (['eraser', 'laser', 'spot', 'measure'].includes(S.tool)) requestLive();
       else if (S.tool === 'protractor') MB.x.protMove(e.clientX, e.clientY);
       return;
     }
     if (G.id !== e.pointerId) return;
+    if (!e.buttons) { onUp({ type: 'pointercancel', pointerId: e.pointerId }); return; } // the release got lost: finish what was drawn so far
     const sx = e.clientX, sy = e.clientY;
     const [x, y] = toWorld(sx, sy);
     switch (G.type) {
@@ -1338,16 +1394,18 @@
       }
       case 'marquee': G.x2 = x; G.y2 = y; break;
     }
+    if (EDGE_DRAGS.has(G.type) && viewEnabled()) watchEdge(e);
     requestLive();
   }
 
   function onUp(e) {
     if (e.pointerId === penDownId) penDownId = null;
-    if (touches.has(e.pointerId)) { touches.delete(e.pointerId); return; }
+    if (touches.has(e.pointerId)) { touches.delete(e.pointerId); if (S.surface === 'board') scheduleSave(true); return; }
     if (!G || G.id !== e.pointerId) return;
     const g = G;
     dropMoveLayer();
     G = null;
+    if (S.tool !== 'select') showPointer();
     const v = cur().view;
     switch (g.type) {
       case 'stroke': {
@@ -1385,11 +1443,15 @@
       }
       case 'pan':
         // a right-click that did not drag opens the round quick menu (Esc or C go back to the mouse)
-        if (!g.moved && g.btn === 2) {
+        if (!g.moved && g.btn === 2 && e.type !== 'pointercancel') {
           if (MB.x && MB.x.radial) MB.x.radial(g.sx, g.sy);
           else leaveToCursor();
         }
+        if (g.moved && S.surface === 'board') scheduleSave(true);
         refreshUI();
+        break;
+      case 'move': case 'scale': case 'rotate': case 'erase':
+        if (g.dirty && S.surface === 'board') scheduleSave(); // the save that began with the drag may already have been written
         break;
       case 'marquee': {
         const x0 = Math.min(g.x1, g.x2), y0 = Math.min(g.y1, g.y2), x1 = Math.max(g.x1, g.x2), y1 = Math.max(g.y1, g.y2);
@@ -1438,8 +1500,125 @@
     const k2 = clamp(v.k * f, S.zoom ? 1 : 0.02, S.zoom ? 16 : 64);
     v.x = sx - (sx - v.x) * (k2 / v.k); v.y = sy - (sy - v.y) * (k2 / v.k); v.k = k2;
     clampView(); requestZoom(); refreshZoomLabel();
-    if (S.surface === 'board') scheduleSave();
+    if (S.surface === 'board') scheduleSave(true);
   }
+
+  // ---- moving around the whiteboard: it has no edges, so there are many ways to get about ------------
+  function panBy(dx, dy, keepLayer) {
+    const v = cur().view;
+    v.x = snapPx(v.x + dx); v.y = snapPx(v.y + dy);
+    clampView(); requestView(keepLayer);
+    if (S.surface === 'board') scheduleSave(true);
+  }
+  // Glide to another view (buttons, keys, the small map). Whatever else moves the view in the meantime ends the glide.
+  let glide = null;
+  function stopGlide() { glide = null; }
+  const viewGoal = () => (glide && glide.sc === cur() ? glide.to : cur().view); // quick presses add up instead of getting lost
+  function glideTo(to, ms) {
+    const sc = cur(), v = sc.view, goal = { x: snapPx(to.x), y: snapPx(to.y), k: to.k };
+    const put = (x, y, k) => {
+      const zoomed = sc.view.k !== k;
+      sc.view.x = x; sc.view.y = y; sc.view.k = k;
+      clampView();
+      if (zoomed) requestZoom(); else requestView();
+      refreshZoomLabel();
+    };
+    if (S.surface === 'board') scheduleSave(true);
+    if (S.zoom || !S.cfg.zoom.animate) { glide = null; put(goal.x, goal.y, goal.k); return; }
+    const from = { x: v.x, y: v.y, k: v.k }, me = (glide = { sc, to: goal, at: { ...from } }), t0 = performance.now();
+    // the point of the screen that stays put while zooming from one view to the other
+    const turn = Math.abs(goal.k / from.k - 1) > 1e-4;
+    const fix = (a, b) => (a / from.k - b / goal.k) / (1 / from.k - 1 / goal.k), px = turn ? fix(from.x, goal.x) : 0, py = turn ? fix(from.y, goal.y) : 0;
+    const step = () => {
+      if (glide !== me) return;
+      if (cur() !== sc || sc.view.x !== me.at.x || sc.view.y !== me.at.y || sc.view.k !== me.at.k) { glide = null; return; }
+      const t = Math.min(1, (performance.now() - t0) / (ms || 180)), e = 1 - (1 - t) ** 3;
+      if (t === 1) { glide = null; put(goal.x, goal.y, goal.k); return; }
+      if (turn) { const k = from.k * (goal.k / from.k) ** e, f = k / from.k; put(px - (px - from.x) * f, py - (py - from.y) * f, k); }
+      else put(snapPx(from.x + (goal.x - from.x) * e), snapPx(from.y + (goal.y - from.y) * e), goal.k);
+      me.at = { x: sc.view.x, y: sc.view.y, k: sc.view.k };
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+  function glideZoom(sx, sy, f, ms) {
+    if (S.zoom) { zoomAt(sx, sy, f); return; }
+    const v = viewGoal(), k = clamp(v.k * f, 0.02, 64);
+    glideTo({ x: sx - (sx - v.x) * (k / v.k), y: sy - (sy - v.y) * (k / v.k), k }, ms);
+  }
+  const zoomStepBy = (f) => glideZoom(W / 2, H / 2, f);
+  const zoomToPct = (pct) => glideZoom(W / 2, H / 2, pct / 100 / viewGoal().k);
+  // a whole window to the side: fresh space next to what is written now, and back again
+  function screenStep(dx, dy) { const v = viewGoal(); glideTo({ x: v.x - dx * W, y: v.y - dy * H, k: v.k }, 260); }
+
+  const ARROWS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+  // Arrow keys: a tap moves the page a little, holding the key keeps it moving
+  const heldArrows = new Set();
+  let arrowRun = null;
+  function arrowDown(key) {
+    if (heldArrows.has(key)) return;
+    stopGlide(); heldArrows.add(key);
+    if (arrowRun) return;
+    const me = (arrowRun = { t0: performance.now(), last: performance.now(), dir: ARROWS[key], x: 0, y: 0 });
+    const step = () => {
+      if (arrowRun !== me) return;
+      if (!viewEnabled() || overlayActive() || editing) { heldArrows.clear(); arrowRun = null; return; }
+      const now = performance.now(), dt = Math.min(50, now - me.last) / 1000, speed = 500 + 1100 * Math.min(1, (now - me.t0) / 700);
+      let dx = 0, dy = 0;
+      for (const k of heldArrows) { dx += ARROWS[k][0]; dy += ARROWS[k][1]; }
+      me.last = now;
+      if (dx || dy) { me.x += Math.abs(dx) * speed * dt; me.y += Math.abs(dy) * speed * dt; panBy(-dx * speed * dt, -dy * speed * dt); }
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+  function arrowUp(key) {
+    if (!heldArrows.delete(key) || heldArrows.size || !arrowRun) return;
+    const r = arrowRun, tap = performance.now() - r.t0 < 180, left = 80 - Math.max(r.x, r.y);
+    arrowRun = null;
+    if (tap && left > 0) { const v = cur().view; glideTo({ x: v.x - r.dir[0] * left, y: v.y - r.dir[1] * left, k: v.k }, 120); }
+  }
+  // Arrow keys with something selected: move it by one point (Shift: ten). Quick presses are undone together.
+  let nudged = { t: 0, objs: [] };
+  function nudge(key, far) {
+    const k = cur().view.k, d = (far ? 10 : 1) / k, dx = ARROWS[key][0] * d, dy = ARROWS[key][1] * d, now = performance.now();
+    const was = [...S.sel], next = was.map((o) => MB.transform(o, { dx, dy })), same = nudged.objs.length === was.length && nudged.objs.every((o) => S.sel.has(o));
+    if (now - nudged.t > 900 || !same) pushUndo(); else if (S.surface === 'board') scheduleSave();
+    replaceObjs({ curr: was, idxs: null }, next);
+    nudged = { t: now, objs: next };
+    requestLive();
+  }
+
+  // Dragging something against the edge of the window: the page moves along, so things can be drawn and dragged further than
+  // the window shows.
+  const EDGE_DRAGS = new Set(['move', 'scale', 'shape', 'marquee']), EDGE = 26;
+  let edge = null;
+  const edgePull = (p, size) => (p < EDGE ? Math.max(-1, (p - EDGE) / EDGE) : p > size - EDGE ? Math.min(1, (p - size + EDGE) / EDGE) : 0);
+  function watchEdge(e) {
+    if (e.again) return;
+    const ex = edgePull(e.clientX, W), ey = edgePull(e.clientY, H);
+    if (!ex && !ey) { G.free = true; edge = null; return; }
+    if (!G.free) return; // the drag began at the edge: first it has to leave it
+    const last = { clientX: e.clientX, clientY: e.clientY, pointerId: e.pointerId, pointerType: e.pointerType, buttons: e.buttons, shiftKey: e.shiftKey, ctrlKey: e.ctrlKey, altKey: e.altKey, again: true };
+    if (edge && edge.g === G) { Object.assign(edge, { ex, ey, last }); return; }
+    const me = (edge = { g: G, ex, ey, last, t0: performance.now(), at: performance.now() });
+    const step = () => {
+      if (edge !== me) return;
+      if (G !== me.g || !viewEnabled()) { edge = null; return; }
+      const now = performance.now(), dt = Math.min(50, now - me.at) / 1000, held = now - me.t0 - 200;
+      me.at = now;
+      if (held > 0) {
+        const speed = 250 + 1000 * Math.min(1, held / 900);
+        panBy(-me.ex * speed * dt, -me.ey * speed * dt, true);
+        const l = G.layer, v = cur().view;
+        if (l && (Math.abs(v.x - l.vx) > W * 0.4 || Math.abs(v.y - l.vy) > H * 0.4)) { dropMoveLayer(); startMoveLayer(G); } // its picture only covers the surroundings
+        onMove(me.last);
+      }
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+
   function changeSize(d) {
     const key = sizeKey(S.tool);
     S.sizes[key] = clamp(S.sizes[key] + d * (S.sizes[key] >= 12 ? 2 : 1), 1, 40);
@@ -1457,9 +1636,21 @@
       requestLive();
       return;
     }
-    if (S.zoom && S.zoom.nav) { S.zoom.target = clamp(S.zoom.target * (up ? 1.25 : 0.8), 1, 12); zoomNav(); return; }
-    if (e.ctrlKey || !viewEnabled()) { changeSize(up ? 1 : -1); return; }
-    zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.0015));
+    if (S.zoom && S.zoom.nav) { zoomStep(up); return; }
+    if (!viewEnabled()) { changeSize(up ? 1 : -1); return; }
+    const notch = !(e.wheelDeltaY % 120) && Math.abs(e.deltaY) >= 40; // a mouse wheel turns in steps, a touchpad runs smoothly
+    const sideways = e.deltaX || (e.shiftKey ? e.deltaY : 0), moves = S.surface === 'board' && S.cfg.board.wheel === 'move';
+    const zoom = () => (notch ? glideZoom(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.0015), 130) : zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.0015)));
+    // two fingers pinched on a touchpad arrive as a wheel with Ctrl, although nobody holds that key
+    if (e.ctrlKey && !S.ctrl && !notch) zoomAt(e.clientX, e.clientY, Math.exp(-clamp(e.deltaY, -60, 60) * 0.01));
+    else if (e.ctrlKey) { if (moves) zoom(); else changeSize(up ? 1 : -1); }
+    else if (Math.abs(sideways) > Math.abs(e.deltaY) || (e.shiftKey && sideways)) scrollBy(-sideways, 0, notch || Math.abs(sideways) >= 100);
+    else if (moves) scrollBy(-e.deltaX, -e.deltaY, notch);
+    else zoom();
+  }
+  function scrollBy(dx, dy, steps) {
+    if (!steps || S.zoom) { stopGlide(); panBy(dx, dy); return; }
+    const v = viewGoal(); glideTo({ x: v.x + dx, y: v.y + dy, k: v.k }, 130);
   }
 
   // ======================================================================
@@ -1484,9 +1675,48 @@
     rectsQueued = true;
     requestAnimationFrame(() => { rectsQueued = false; reportRects(); });
   }
+  // While a button, a finger or a pen is held down on one of our own windows, the whole screen belongs to that press (the main process
+  // does the same for the mouse, see onUiInput there; this also covers touch, and a press that began in another mode).
+  let uiHeld = false;
+  const EVERYWHERE = [{ x: -1e5, y: -1e5, w: 3e5, h: 3e5 }];
+  function holdMouse(on) {
+    if (uiHeld === on) return;
+    uiHeld = on;
+    if (lastInteractive === false) reportRects();
+  }
+  addEventListener('pointerdown', () => holdMouse(true), true);
+  addEventListener('pointerup', () => holdMouse(false), true);
+  addEventListener('pointercancel', () => holdMouse(false), true);
+  addEventListener('pointermove', (e) => { if (uiHeld && !e.buttons) holdMouse(false); }, true); // the release got lost somewhere
+  addEventListener('blur', () => holdMouse(false));
+
+  // One drag, from the press to the release. It also ends when the system cancels it, when something else takes the mouse, and when
+  // the pointer moves with no button down: nothing may ever stay stuck to the mouse.
+  let endDrag = null;
+  function startDrag(node, e, move, done) {
+    if (endDrag) endDrag();
+    const id = e.pointerId;
+    try { node.setPointerCapture(id); } catch { /* synthetic pointer */ }
+    const mv = (ev) => { if (ev.pointerId !== id) return; if (ev.buttons) move(ev); else end(); };
+    const up = (ev) => { if (ev.pointerId === id && (ev.type !== 'lostpointercapture' || ev.target === node)) end(); };
+    const ends = ['pointerup', 'pointercancel', 'lostpointercapture'];
+    function end() {
+      if (endDrag !== end) return;
+      endDrag = null;
+      removeEventListener('pointermove', mv, true);
+      for (const n of ends) removeEventListener(n, up, true);
+      try { node.releasePointerCapture(id); } catch { /* already released */ }
+      if (done) done();
+    }
+    endDrag = end;
+    addEventListener('pointermove', mv, true);
+    for (const n of ends) addEventListener(n, up, true);
+  }
+
   function reportRects() {
     const rs = [];
     if (S.hold > 0) { sendRects(rs); return; }
+    if (uiHeld && lastInteractive === false) { sendRects(EVERYWHERE); return; }
     for (const n of document.querySelectorAll('#toolbar:not([hidden]), #pagebar:not([hidden]), .flyout:not([hidden]), .toast, .hitui:not([hidden])')) {
       const r = n.getBoundingClientRect();
       if (r.width && r.height) rs.push({ x: r.left, y: r.top, w: r.width, h: r.height });
@@ -1531,7 +1761,7 @@
 
   function toggleDraw() {
     if (S.surface === 'board') { setSurface('screen'); setMode('draw'); return; }
-    if (S.zoom) { exitZoom(); return; }
+    if (S.zoom) { leaveZoom(); return; }
     setMode(S.mode === 'draw' ? 'cursor' : 'draw');
   }
   function setSurface(s) {
@@ -1541,6 +1771,10 @@
     if (s === 'board') { S.mode = 'draw'; S.inkHidden = false; void ensureBoardLoaded(); }
     else S.editor = false;
     refreshUI(); render();
+    if (s === 'board' && S.cfg.board.hint && !S.editor && !S.modal) {
+      S.cfg.board.hint = false; saveCfg();
+      toast('The whiteboard has no end: drag with the right mouse button to move around, and turn the wheel to zoom', [], 9000);
+    }
   }
   function toggleBoard(color) {
     if (S.surface === 'board' && (!color || cur().bg.color === color)) { setSurface('screen'); setMode('cursor'); return; }
@@ -1609,38 +1843,66 @@
   const pageStep = (d) => pageTo(pageIndex() + d);
 
   function fitView() {
-    const sc = cur(), b = MB.unionBounds(sc.objects);
-    if (!b) { sc.view = { x: 0, y: 0, k: 1 }; } else {
-      const k = clamp(Math.min((W - 160) / Math.max(b.w, 1), (H - 160) / Math.max(b.h, 1)), 0.02, 1);
-      sc.view = { k, x: W / 2 - (b.x + b.w / 2) * k, y: H / 2 - (b.y + b.h / 2) * k };
-    }
-    render(); refreshZoomLabel();
+    const b = MB.unionBounds(cur().objects);
+    if (!b) { glideTo({ x: 0, y: 0, k: 1 }, 260); return; }
+    const k = clamp(Math.min((W - 160) / Math.max(b.w, 1), (H - 160) / Math.max(b.h, 1)), 0.02, 1);
+    glideTo({ k, x: W / 2 - (b.x + b.w / 2) * k, y: H / 2 - (b.y + b.h / 2) * k }, 260);
   }
 
   // ======================================================================
   // Zoom (freeze the screen, magnify, draw on it)
   // ======================================================================
+  let zoomBusy = false; // the picture of the screen is still being taken
   async function startZoom() {
-    if (S.zoom) { exitZoom(); return; }
+    if (S.zoom) { leaveZoom(); return; }
+    if (zoomBusy) return;
+    zoomBusy = true;
+    try { await openZoom(); } finally { zoomBusy = false; }
+  }
+  async function openZoom() {
+    MB.x.stopLiveZoom();
     if (S.surface === 'board') setSurface('screen');
     const prevMode = S.mode;
     const pos = await api.invoke('cursor-pos');
     S.mouse.x = clamp(pos.x, 0, W); S.mouse.y = clamp(pos.y, 0, H);
     const bmp = await grab(true);
-    S.screen.bg = { image: bmp, w: W, h: H };
-    S.zoom = { nav: true, k: 1, target: 2, prevMode };
+    const z = S.cfg.zoom;
+    S.screen.bg = { image: bmp, w: W, h: H, sharp: !z.smooth };
+    S.zoom = { nav: true, k: 1, target: clamp(z.level || 2, 1, 12), prevMode };
     S.mode = 'draw';
     refreshUI(); zoomNav();
   }
+  const zoomEase = (k, target, f) => (!S.cfg.zoom.animate || Math.abs(target - k) < 0.003 ? target : k + (target - k) * f);
+  function zoomStep(up) {
+    if (S.zoom.closing) return;
+    S.zoom.target = clamp(S.zoom.target * (up ? 1.25 : 0.8), 1, 12); zoomNav();
+  }
   function zoomNav() {
     const z = S.zoom;
-    if (!z || !z.nav) return;
-    z.k += (z.target - z.k) * 0.3;
-    if (Math.abs(z.target - z.k) < 0.003) z.k = z.target;
+    if (!z || !z.nav || z.closing) return;
+    z.k = zoomEase(z.k, z.target, 0.3);
     const v = S.screen.view;
     v.k = z.k; v.x = S.mouse.x * (1 - z.k); v.y = S.mouse.y * (1 - z.k);
     render();
     if (z.k !== z.target) requestAnimationFrame(zoomNav);
+  }
+  // leaving by hand (Esc, right click, the shortcut): glide back to the whole screen first; any other way out is immediate
+  function leaveZoom() {
+    const z = S.zoom;
+    if (!z) return;
+    if (z.closing || !S.cfg.zoom.animate || cur().view.k < 1.02) { exitZoom(); return; }
+    if (editing) commitText();
+    G = null; S.sel.clear(); z.closing = true; z.nav = true;
+    const v = S.screen.view, px = v.x / (1 - v.k), py = v.y / (1 - v.k); // the point that stays where it is
+    refreshUI();
+    const glide = () => {
+      if (S.zoom !== z) return;
+      v.k = zoomEase(v.k, 1, 0.34);
+      if (v.k < 1.01) { exitZoom(); return; }
+      v.x = px * (1 - v.k); v.y = py * (1 - v.k);
+      render(); requestAnimationFrame(glide);
+    };
+    glide();
   }
   function exitZoom() {
     if (!S.zoom) return;
@@ -1807,6 +2069,7 @@
     return c;
   }
   async function captureActive() {
+    MB.x.stopLiveZoom(); // cut out by position, so the screen has to be at its normal size
     closeFlyouts();
     let r;
     try { r = await api.invoke('win-active'); } catch (err) { toast('Could not find the active window: ' + (err.message || err)); return; }
@@ -1822,6 +2085,7 @@
     } catch (err) { toast('Could not pin window: ' + (err.message || err)); }
   }
   async function captureRepeat() {
+    MB.x.stopLiveZoom(); // cut out by position, so the screen has to be at its normal size
     const r = S.lastSnip;
     if (!r) { toast('Nothing to repeat yet — capture a region first'); return; }
     const c = cropCanvas(bmpToCanvas(await grab(false, true)), r);
@@ -1976,6 +2240,7 @@
     const pos = await api.invoke('cursor-pos');
     const bmp = await grab(false, kind === 'region');
     const src = bmpToCanvas(bmp);
+    MB.x.stopLiveZoom(); // the picture shows what was seen, enlarged; choosing from it must not enlarge it once more
     S.snip = { kind, then: then || 'copy', src, sctx: src.getContext('2d', { willReadFrequently: true }), drag: null, pts: null, x: pos.x, y: pos.y };
     snipCanvas.width = Math.round(W * dpr); snipCanvas.height = Math.round(H * dpr);
     snipEl.hidden = false;
@@ -2354,6 +2619,7 @@
     mag: '<circle cx="10" cy="10" r="6"/><path d="M20 20l-5.500-5.500"/><path d="M7 10h6" opacity=".6"/>',
     ocr: '<path d="M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4"/><path d="M8 9h8M8 12h8M8 15h5"/>',
     palette: '<path d="M12 3a9 9 0 100 18c1.500 0 2-1 2-2s-1-2 0-3 2 0 4-1a6 6 0 003-5c0-4-4-7-9-7z"/><circle cx="7.500" cy="11" r="1"/><circle cx="10" cy="7" r="1"/><circle cx="15" cy="7.500" r="1"/>',
+    theme: '<circle cx="12" cy="12" r="8.500"/><path d="M12 3.500a8.500 8.500 0 010 17z" fill="currentColor"/>',
     gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.900 4.900l2.100 2.100M17 17l2.100 2.100M4.900 19.100L7 17M17 7l2.100-2.100"/>',
     screens: '<rect x="2" y="5" width="12" height="9" rx="1"/><rect x="10" y="10" width="12" height="9" rx="1"/>',
     print: '<path d="M7 8V3h10v5M7 17H4V9h16v8h-3M7 14h10v7H7z"/>',
@@ -2385,6 +2651,7 @@
     boards: '<rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="8" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/>',
     camera: '<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>',
     region: '<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/>',
+    map: '<path d="M9 4L3 6.500V20l6-2.500 6 2.500 6-2.500V4l-6 2.500z"/><path d="M9 4v13.500M15 6.500V20"/>',
     monitor: '<rect x="3" y="4" width="18" height="13" rx="1"/><path d="M8 21h8M12 17v4"/>',
     window: '<rect x="3" y="4" width="18" height="16" rx="1"/><path d="M3 9h18"/>',
     repeat: '<path d="M4 12a8 8 0 0114-5l2 2M20 4v5h-5"/><path d="M20 12a8 8 0 01-14 5l-2-2M4 20v-5h5"/>',
@@ -2542,15 +2809,18 @@
     grip.title = 'Drag to move the toolbar';
     toolbar.appendChild(grip);
     grip.addEventListener('pointerdown', (e) => {
-      grip.setPointerCapture(e.pointerId);
+      if (e.button !== 0) return;
       const r = toolbar.getBoundingClientRect(), ox = e.clientX - r.left, oy = e.clientY - r.top;
-      const mv = (ev) => placeToolbar(ev.clientX - ox, ev.clientY - oy);
-      const up = () => {
-        grip.removeEventListener('pointermove', mv); grip.removeEventListener('pointerup', up);
+      let moved = false;
+      startDrag(grip, e, (ev) => {
+        if (!moved && Math.hypot(ev.clientX - e.clientX, ev.clientY - e.clientY) < 3) return; // a click does not free a docked toolbar
+        moved = true; placeToolbar(ev.clientX - ox, ev.clientY - oy);
+      }, () => {
+        if (!moved) return;
         try { localStorage.setItem('tbpos', JSON.stringify([toolbar.offsetLeft, toolbar.offsetTop])); } catch { /* optional */ }
         if (S.cfg.general.toolbar.dock !== 'float') { S.cfg.general.toolbar.dock = 'float'; saveCfg(); }
-      };
-      grip.addEventListener('pointermove', mv); grip.addEventListener('pointerup', up);
+        MB.nav.refresh(); // the small map gets out of the way
+      });
     });
 
     recPill = el('div');
@@ -2735,6 +3005,7 @@
       flyLabel(f, 'MultiBoard');
       row(f, 'search', 'Search for any command…', '/', () => MB.x.search());
       row(f, 'gear', 'Settings…', hk('settings') || 'F10', () => MB.x.showSettings());
+      row(f, 'theme', 'Light mode', '', toggleTheme, { check: isLight(), keep: () => menuFly });
       row(f, 'help', 'Shortcuts & help', 'F1', showHelp);
       row(f, 'screens', 'Choose screen…', hk('screens'), () => MB.x.showScreens());
       row(f, 'pen', 'Draw with a finger (instead of moving the view)', '', () => { S.touchDraw = !S.touchDraw; }, { check: !!S.touchDraw, keep: () => menuFly });
@@ -2756,6 +3027,16 @@
     } catch { /* default position */ }
   }
   function saveCfg() { return api.invoke('settings-set', S.cfg).catch(() => {}); }
+  // dark or light windows and menus; "auto" goes with Windows. The last one is remembered here too, so that it is right from the first moment
+  const winLight = matchMedia('(prefers-color-scheme: light)');
+  const isLight = () => { const t = S.cfg.general.theme; return t === 'light' || (t === 'auto' && winLight.matches); };
+  function applyTheme() {
+    const t = isLight() ? 'light' : 'dark';
+    document.documentElement.dataset.theme = t;
+    try { localStorage.setItem('theme', t); } catch { /* optional */ }
+  }
+  winLight.addEventListener('change', applyTheme);
+  function toggleTheme() { S.cfg.general.theme = isLight() ? 'dark' : 'light'; applyTheme(); saveCfg(); }
   // orientation, docking, shrinking and the "capture only" look
   function applyToolbarLayout() {
     const t = S.cfg.general.toolbar, lite = S.runMode === 'lite';
@@ -2958,10 +3239,11 @@
     mk('add', icon('plus') + '<span class="addtxt">New page</span>', 'New page (Ctrl+N)', () => newPage());
     mk('del', icon('trash'), 'Delete this page (Ctrl+W)', removePage, 'mp');
     psep('bo');
-    mk('zout', icon('minus'), 'Zoom out (Ctrl −)', () => zoomAt(W / 2, H / 2, 1 / 1.25), 'bo');
-    mk('zoom', '100%', 'Zoom — click to reset to 100% (Ctrl 0)', () => zoomAt(W / 2, H / 2, 1 / cur().view.k), 'bo');
-    mk('zin', icon('plus'), 'Zoom in (Ctrl +)', () => zoomAt(W / 2, H / 2, 1.25), 'bo');
-    mk('fit', icon('region'), 'Fit everything on screen', fitView, 'bo');
+    mk('zout', icon('minus'), 'Zoom out (Ctrl −)', () => zoomStepBy(1 / 1.25), 'bo');
+    mk('zoom', '100%', 'Zoom — click to reset to 100% (Ctrl 0)', () => zoomToPct(100), 'bo');
+    mk('zin', icon('plus'), 'Zoom in (Ctrl +)', () => zoomStepBy(1.25), 'bo');
+    mk('fit', icon('region'), 'Fit everything on screen (Ctrl 9)', () => fitView(), 'bo');
+    mk('map', icon('map'), 'Show / hide the small map of the whiteboard', () => MB.nav.toggle(), 'bo');
   }
   function refreshZoomLabel() {
     if (PB.zoom) { const k = cur().view.k * 100; PB.zoom.textContent = (k < 10 ? k.toFixed(1) : Math.round(k)) + '%'; }
@@ -3013,8 +3295,10 @@
       BOARD_BGS.forEach((c, i) => PB['bg' + i].classList.toggle('active', cur().bg.color === c));
       refreshZoomLabel();
     }
+    if (PB.map) PB.map.classList.toggle('on', S.cfg.board.map);
+    if (MB.nav) MB.nav.refresh();
     document.body.classList.toggle('ink-hidden', S.inkHidden);
-    live.style.cursor = S.zoom && S.zoom.nav ? 'zoom-in' : S.space || t === 'pan' ? 'grab' : t === 'select' ? 'default' : t === 'text' ? 'text' : ['eraser', 'laser', 'spot'].includes(t) ? 'none' : 'crosshair';
+    showPointer();
     if (S.cfg.general.toolbar.dock !== 'float' && B.mini) placeDocked();
     applyInteractivity();
   }
@@ -3070,10 +3354,10 @@
   function openModal(title, body) {
     $('#modalTitle').textContent = title;
     const mb = $('#modalBody'); mb.innerHTML = ''; mb.appendChild(body);
-    modalReturnFocus = document.activeElement;
+    // one dialog can take the place of another: what the first one switched off must still be switched on again at the end
+    if (!S.modal) { modalReturnFocus = document.activeElement; modalInert = []; }
     $('#modal').hidden = false; S.modal = true;
     // keep the keyboard (and screen readers) inside the dialog
-    modalInert = [];
     for (const n of document.body.children) {
       if (n.id === 'modal' || n.id === 'toasts' || n.tagName === 'SCRIPT' || n.inert) continue;
       n.inert = true; modalInert.push(n);
@@ -3111,6 +3395,8 @@
     sec('Anywhere in Windows (main modes)');
     line('Draw on the screen (on / off)', hk('draw')); line('Whiteboard', hk('board'));
     line('Zoom the screen', hk('zoom')); line('Live zoom', hk('liveZoom'));
+    line('In zoom: closer / further · draw · leave', 'Wheel or ↑ ↓  ·  Click  ·  Right-click or Esc');
+    if (S.cfg.zoom.keys) line('In live zoom: closer / further', 'Ctrl+↑  ·  Ctrl+↓');
     line('Record the screen (start / stop)', hk('record')); line('Pause / resume the recording', hk('pause'));
     line('Break timer', hk('timer')); line('Show / hide the toolbar', hk('toolbar'));
     line('Hide / show MultiBoard', hk('toggleVisible')); line('Every other shortcut', 'Settings → Hotkeys (F10)');
@@ -3145,14 +3431,17 @@
     line('New page · Delete page', 'Ctrl+N · Ctrl+W'); line('Next · Previous page', 'PgDn · PgUp');
     line('First · Last page', 'Home · End');
     sec('Whiteboard & zoom');
-    line('Zoom in / out', 'Wheel, pinch, Ctrl + / −'); line('Reset the view', 'Ctrl+0');
+    line('Zoom in / out', 'Wheel, pinch, Ctrl + / −, Shift+↑ / ↓'); line('Zoom to 100% · Fit everything on screen', 'Ctrl+0 · Ctrl+9');
+    line('Move around (the whiteboard has no end)', 'Right-drag  ·  Space+drag  ·  ← ↑ ↓ →');
+    line('Move sideways', 'Shift+wheel'); line('Move by a whole window', 'Ctrl + ← ↑ ↓ →');
+    line('Move the selected objects by one point (Shift = 10)', '← ↑ ↓ →');
     line('Rotate the ruler', 'Wheel over it (Shift = 15°)');
     line('Break timer: set the minutes', 'Type a number');
     const p = el('p', '', 'Pen tablets: pressure comes through Windows Ink — keep “Use Windows Ink” ticked in Wacom Tablet Properties. The eraser end of the pen erases automatically. Every shortcut that works anywhere in Windows can be changed in Settings → Hotkeys (F10).');
     d.appendChild(p);
     if (HK.failed.length) {
       const w = el('p', '', 'These shortcuts are taken by another program and are not active: ' + HK.failed.join(', '));
-      w.style.color = '#ffb340';
+      w.style.color = 'var(--warn)';
       d.appendChild(w);
     }
     openModal('MultiBoard — shortcuts', d);
@@ -3331,6 +3620,7 @@
     else if (/^Digit\d$/.test(e.code) && !e.shiftKey) k = e.code.slice(5);
     else if (e.code === 'Slash') k = '/'; // a full stop on the Hebrew layout
 
+    const again = e.repeat && !!glide; // a zoom or window-by-window key that is held down: one step after the other, not thirty a second
     if (e.ctrlKey || e.metaKey) {
       switch (k) {
         case 'z': e.shiftKey ? redo() : undo(); break;
@@ -3347,9 +3637,11 @@
         case 'p': printImage(e.shiftKey); break;
         case 'n': newPage(); break;
         case 'w': removePage(); break;
-        case '=': case '+': if (viewEnabled()) zoomAt(W / 2, H / 2, 1.25); break;
-        case '-': if (viewEnabled()) zoomAt(W / 2, H / 2, 0.8); break;
-        case '0': if (viewEnabled()) zoomAt(W / 2, H / 2, 1 / cur().view.k); break;
+        case '=': case '+': if (viewEnabled() && !again) zoomStepBy(1.25); break;
+        case '-': if (viewEnabled() && !again) zoomStepBy(0.8); break;
+        case '0': if (viewEnabled()) zoomToPct(100); break;
+        case '9': if (S.surface === 'board') fitView(); break;
+        case 'ArrowLeft': case 'ArrowRight': case 'ArrowUp': case 'ArrowDown': if (viewEnabled() && !again) screenStep(...ARROWS[k]); break;
         default: return;
       }
       e.preventDefault();
@@ -3360,7 +3652,7 @@
         if (flyouts.some((f) => !f.el.hidden)) closeFlyouts();
         else if (S.tool === 'crop') setTool('select');
         else if (S.sel.size) { S.sel.clear(); requestLive(); }
-        else if (S.zoom) exitZoom();
+        else if (S.zoom) leaveZoom();
         else if (S.editor) closeEditor(false);
         else leaveToCursor(); // from the screen drawing and from the whiteboard alike
         break;
@@ -3375,8 +3667,15 @@
       case 'PageUp': pageStep(-1); break;
       case 'Home': pageTo(0); break;
       case 'End': pageTo(Infinity); break;
-      case 'ArrowUp': if (S.zoom && S.zoom.nav) { S.zoom.target = clamp(S.zoom.target * 1.25, 1, 12); zoomNav(); } break;
-      case 'ArrowDown': if (S.zoom && S.zoom.nav) { S.zoom.target = clamp(S.zoom.target * 0.8, 1, 12); zoomNav(); } break;
+      case 'ArrowUp': case 'ArrowDown': case 'ArrowLeft': case 'ArrowRight': {
+        const up = k === 'ArrowUp', upDown = up || k === 'ArrowDown';
+        if (S.zoom && S.zoom.nav) { if (upDown) zoomStep(up); }
+        else if (S.sel.size) nudge(k, e.shiftKey);
+        else if (!viewEnabled()) return;
+        else if (e.shiftKey && upDown) { if (!again) zoomStepBy(up ? 1.25 : 0.8); } // the same as in Microsoft Whiteboard
+        else arrowDown(k);
+        break;
+      }
       case '[': case '-': changeSize(-1); break;
       case ']': case '=': case '+': changeSize(1); break;
       case 'x': // X clears the page (Ink2Go); Shift+X is the blur tool
@@ -3402,8 +3701,13 @@
   document.addEventListener('keyup', (e) => {
     if (e.key === 'Tab') S.tab = false;
     if (e.key === ' ' && S.space) { S.space = false; refreshUI(); }
+    if (ARROWS[e.key]) arrowUp(e.key);
   });
-  window.addEventListener('blur', () => { S.tab = false; S.space = false; });
+  // is Ctrl really held down? (see onWheel)
+  for (const n of ['keydown', 'keyup']) addEventListener(n, (e) => { S.ctrl = e.ctrlKey; }, true);
+  document.addEventListener('keydown', noteHeld);
+  document.addEventListener('keyup', noteHeld);
+  window.addEventListener('blur', () => { S.tab = false; S.space = false; S.ctrl = false; heldArrows.clear(); arrowRun = null; noteHeld({}); });
 
   // ======================================================================
   // Wiring
@@ -3455,6 +3759,8 @@
       case 'settings': MB.x.showSettings(); break;
       case 'pause': togglePause(); break;
       case 'livezoom': MB.x.toggleLiveZoom(); break;
+      case 'livezoom-step': MB.x.liveZoomStep(arg); break;
+      case 'livezoom-ended': MB.x.stopLiveZoom(); break;
       case 'capture-active': captureActive(); break;
       case 'capture-control': MB.f.captureControl(); break;
       case 'capture-scroll': startSnip('region', 'scroll', 'rect'); break;
@@ -3501,6 +3807,7 @@
   setInterval(savePrefs, 4000);
 
   async function init() {
+    try { document.documentElement.dataset.theme = localStorage.getItem('theme') || 'dark'; } catch { /* dark */ }
     restorePrefs();
     buildToolbar();
     buildPagebar();
@@ -3515,6 +3822,7 @@
       HK = { hotkeys: r.settings.hotkeys, failed: r.failed, commands: r.commands };
       MB.initLang(r.settings.general.lang, r.locale);
     } catch { /* keep defaults */ }
+    applyTheme();
     S.quiet = S.cfg.general.mode === 'quiet';
     S.runMode = S.cfg.general.mode === 'lite' || S.quiet ? 'lite' : 'full';
     applyToolbarLayout();
@@ -3529,11 +3837,13 @@
   MB.app = {
     S, api, el, icon, clamp, sleep, toast, openModal, closeModal, withDialog, setColor, setTool, cur, toWorld, replaceOne, addObjects,
     refreshUI, requestRender, requestLive, savePrefs, restorePrefs, canvasBytes, captureBytes, bmpToCanvas, encodeCanvas, saveCanvas, startSnip, applyToolbarLayout, saveCfg, queueRects,
-    annotateCanvas, setMode, grab, handleCapture, cropCanvas, closeFlyouts, applyInteractivity, hk, dims: () => ({ W, H, dpr }),
+    annotateCanvas, setMode, grab, handleCapture, startDrag, showPointer, cropCanvas, closeFlyouts, applyInteractivity, hk, dims: () => ({ W, H, dpr }),
+    // used by the small map (boardnav.js)
+    glideTo, panBy, stopGlide, glideZoom, zoomAt, fitView, isBusy: () => !!G || !!glide,
     // used by the round menu (radial.js)
     changeSize, clearAll, undo, redo, newPage, toggleBoard, toggleToolbar, leaveToCursor, sizeKey, curSize,
     isShape: (t) => SHAPES.includes(t), keyColors: KEY_COLOR_LIST, toolKey: (t) => (Object.keys(KEY_TOOLS).find((k) => KEY_TOOLS[k] === t) || '').toUpperCase(),
-    setHK: (r) => { S.cfg = r.settings; HK = { hotkeys: r.settings.hotkeys, failed: r.failed, commands: HK.commands }; },
+    setHK: (r) => { S.cfg = r.settings; applyTheme(); HK = { hotkeys: r.settings.hotkeys, failed: r.failed, commands: HK.commands }; },
     getHK: () => HK,
     // used by the command search (palette.js)
     menuItems, inkOn, setKeyColor, resetKeyColors, keyColorsChanged,
@@ -3542,7 +3852,7 @@
       commitEdit: () => { if (editing) commitText(); },
       toggleDraw, setFx, setBoardBg, setPattern, cycleGlass, startCrop, imageOp, duplicateSelection, deleteSelection, reorderSelection, removePage, pageStep, pageTo, fitView, startTimerFor, selectAll,
       pageCount: () => (S.surface === 'board' ? S.pages.length : S.spages.length),
-      zoomBy: (f) => zoomAt(W / 2, H / 2, f), zoomTo: (pct) => zoomAt(W / 2, H / 2, pct / 100 / cur().view.k),
+      zoomBy: zoomStepBy, zoomTo: zoomToPct, screenStep,
       setSize: (key, n) => { S.sizes[key] = clamp(Math.round(n), 1, 40); refreshUI(); requestLive(); toast(`${{ pen: 'Pen thickness', hl: 'Highlighter width', text: 'Text size' }[key]}: ${S.sizes[key]}`, [], 1800); },
       // the picture a picture command is meant for: the selected one, the one in the editor, or the only one on the page
       picture: () => {
@@ -3578,6 +3888,7 @@
     };
     document.querySelectorAll('.toast').forEach((t) => t.remove());
     const info = {};
+    if (S.search && stage !== 'searchall') MB.x.search(); // left open for the screenshot by the stage before
     if (stage === 'screen') { closeModal(); S.runMode = 'full'; applyToolbarLayout(); }
     if (stage === 'shapes') {
       addPage();
@@ -3847,6 +4158,187 @@
       MB.f.demoTypeEdit();
       await sleep(120);
       info.dtModal = !$('#modal').hidden;
+    } else if (stage === 'pointer') {
+      // the pointer pictures, dragging that cannot get stuck, a dialog over a dialog, the zoom options
+      document.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true })); await sleep(30);
+      closeModal(); closeFlyouts();
+      if (S.surface !== 'screen') setSurface('screen');
+      S.spages = [newScene()]; S.spage = 0; S.screen = S.spages[0]; S.mode = 'draw'; S.zoom = null; S.fx = ''; S.fill = false; S.ruler.on = false;
+      const block = (e) => { if (e.isTrusted) e.stopImmediatePropagation(); }; // the real mouse may be over the window during the test
+      for (const n of ['pointermove', 'pointerdown', 'pointerup']) document.addEventListener(n, block, true);
+      const ok = {}, looks = {}, css = () => decodeURIComponent(live.style.cursor);
+      const key = (type, k, o) => document.dispatchEvent(new KeyboardEvent(type, Object.assign({ key: k, code: k, bubbles: true, cancelable: true }, o || {})));
+      key('keyup', 'Control'); setTool('pen'); setColor('#ff3b30'); // the tests before this one press keys and never let go
+      for (const t of ['pen', 'hl', 'eraser', 'text', 'note', 'stamp', 'glyph', 'blur', 'measure', 'protractor', 'bucket', 'crop', ...SHAPES]) { S.tool = t; refreshUI(); looks[t] = css(); }
+      ok.allPictures = Object.values(looks).every((c) => /url\(/.test(c)) && new Set(Object.values(looks)).size === Object.keys(looks).length;
+      ok.rect = looks.rect.includes(ICONS.rect); ok.ellipse = looks.ellipse.includes(ICONS.ellipse); ok.line = looks.line.includes(ICONS.line); ok.arrow = looks.arrow.includes(ICONS.arrow); ok.eraser = looks.eraser.includes(ICONS.eraser);
+      setTool('rect'); setColor('#34c759'); ok.colour = css().includes('#34c759');
+      S.fill = true; ev('pointermove', 300, 300, { buttons: 0 }); ok.filled = css() !== looks.rect && css().includes('fill="#34c759"'); S.fill = false;
+      setTool('stamp'); const n0 = S.stampN; ev('pointerdown', 300, 300); ev('pointerup', 300, 300); ok.nextNumber = S.stampN === n0 + 1 && css().includes('>' + (n0 + 1) + '</text>');
+      setTool('pen'); key('keydown', 'Shift', { shiftKey: true }); await sleep(180); ok.heldLine = css().includes(ICONS.line);
+      key('keydown', 'Control', { shiftKey: true, ctrlKey: true }); await sleep(180); ok.heldArrow = css().includes(ICONS.arrow);
+      key('keyup', 'Shift', {}); ok.heldNothing = css().includes(ICONS.pen);
+      setTool('select'); ok.select = css() === 'default'; setTool('pan'); ok.pan = css() === 'grab'; setTool('laser'); ok.laser = css() === 'none';
+      S.cfg.general.toolMark = false; setTool('rect'); ok.off = css() === 'crosshair'; S.cfg.general.toolMark = true; refreshUI();
+      // a drawing whose release got lost ends by itself, and the next one starts normally
+      cur().objects = []; ev('pointerdown', 200, 200); ev('pointermove', 260, 260); ev('pointermove', 400, 400, { buttons: 0 });
+      ok.lostRelease = cur().objects.length === 1 && Math.abs(cur().objects[0].x2 - 260) < 1;
+      drag([[500, 200], [560, 260]]); ok.nextDrawing = cur().objects.length === 2;
+      // the toolbar: a release that got lost must not leave it stuck to the mouse
+      S.cfg.general.toolbar.dock = 'float'; applyToolbarLayout(); placeToolbar(200, 60);
+      const grip = toolbar.querySelector('.grip'), pe = (type, x, y, buttons) => grip.dispatchEvent(new PointerEvent(type, { clientX: x, clientY: y, pointerId: 9, pointerType: 'mouse', button: 0, buttons, bubbles: true }));
+      const x0 = toolbar.offsetLeft;
+      pe('pointerdown', 220, 66, 1); pe('pointermove', 320, 66, 1); ok.dragMoves = toolbar.offsetLeft === x0 + 100;
+      pe('pointermove', 420, 66, 0); const x1 = toolbar.offsetLeft; pe('pointermove', 520, 66, 1); ok.dragLetsGo = x1 === x0 + 100 && toolbar.offsetLeft === x1 && !endDrag;
+      pe('pointerdown', 320, 66, 1); pe('pointercancel', 320, 66, 0); pe('pointermove', 720, 66, 1); ok.dragCancelled = toolbar.offsetLeft === x1;
+      // while a button is held in mouse mode, every place on the screen is ours
+      setMode('cursor'); await sleep(40);
+      pe('pointerdown', 320, 66, 1); ok.holdsAll = lastRects === JSON.stringify(EVERYWHERE);
+      pe('pointerup', 320, 66, 0); ok.holdEnds = lastRects !== JSON.stringify(EVERYWHERE);
+      setMode('draw');
+      // a dialog that takes the place of another one leaves nothing switched off
+      openModal('one', el('div')); openModal('two', el('div')); ok.inertWhileOpen = toolbar.inert; closeModal(); ok.nothingInert = !toolbar.inert && !live.inert;
+      // zoom: starting level, no animation, sharp pixels, gliding out
+      const keep = S.cfg.zoom, shot = async () => createImageBitmap(new ImageData(64, 40));
+      const open = async () => { S.screen.bg = { image: await shot(), w: W, h: H, sharp: !S.cfg.zoom.smooth }; S.zoom = { nav: true, k: 1, target: S.cfg.zoom.level, prevMode: 'draw' }; S.mouse.x = 300; S.mouse.y = 200; refreshUI(); zoomNav(); };
+      S.cfg.zoom = { level: 3, animate: false, smooth: false, keys: true }; await open(); ok.zoomAtOnce = S.screen.view.k === 3 && css() === 'zoom-in';
+      zoomStep(true); ok.zoomStep = S.screen.view.k === 3.75; leaveZoom(); ok.zoomOutAtOnce = !S.zoom && S.screen.view.k === 1;
+      S.cfg.zoom = { level: 1.5, animate: true, smooth: true, keys: true }; await open(); ok.zoomGlides = S.screen.view.k > 1 && S.screen.view.k < 1.5;
+      for (let i = 0; i < 100 && S.screen.view.k !== 1.5; i++) await sleep(20); ok.zoomArrives = S.screen.view.k === 1.5;
+      leaveZoom(); ok.glidesOut = !!S.zoom && S.zoom.closing; for (let i = 0; i < 100 && S.zoom; i++) await sleep(20); ok.zoomClosed = !S.zoom && S.screen.view.k === 1 && !S.screen.bg;
+      S.cfg.zoom = keep;
+      for (const n of ['pointermove', 'pointerdown', 'pointerup']) document.removeEventListener(n, block, true);
+      info.ok = ok; info.failed = Object.keys(ok).filter((k) => !ok[k]);
+      // all of them on one sheet for the screenshot: on white, grey and black
+      const sheet = el('div'); sheet.id = 'sheet'; sheet.style.cssText = 'position:fixed;inset:0;z-index:200;display:flex;flex-direction:column';
+      for (const [bg, col] of [['#fff', '#0a84ff'], ['#fff', '#ffffff'], ['#777', '#ff3b30'], ['#111', '#000000'], ['#111', '#ffd60a']]) {
+        const line = el('div'); line.style.cssText = 'flex:1;display:flex;flex-wrap:wrap;gap:14px;padding:10px;align-content:center;background:' + bg;
+        setColor(col); S.stampN = col === '#000000' ? 12 : 3; S.fill = col === '#ffd60a';
+        for (const t of ['pen', 'hl', 'eraser', 'text', 'note', 'stamp', 'glyph', 'blur', 'measure', 'protractor', 'bucket', ...SHAPES]) { S.tool = t; S.colors.hl = col; refreshUI(); const im = el('i'); im.style.cssText = 'width:32px;height:32px;background:' + live.style.cursor.replace(/\) \d+ \d+, \w+$/, ')') + ' 0 0/32px 32px no-repeat'; line.appendChild(im); }
+        sheet.appendChild(line);
+      }
+      S.stampN = 1; S.fill = false; S.colors.hl = '#ffd60a'; setTool('pen'); setColor('#ff3b30');
+      document.body.appendChild(sheet); await sleep(200);
+    } else if (stage === 'canvas') {
+      // the whiteboard without an end: every way to move around it, the small map, and dragging past the edge of the window
+      const old = document.getElementById('sheet'); if (old) old.remove();
+      closeModal(); closeFlyouts(); if (S.editor) closeEditor(false);
+      S.ruler.on = false; S.fx = ''; S.fill = false; S.sizes.pen = 4;
+      S.cfg.zoom = { level: 2, animate: true, smooth: true, keys: true }; S.cfg.board = { map: true, wheel: 'zoom', hint: true };
+      if (S.surface === 'board') setSurface('screen');
+      await ensureBoardLoaded(); // otherwise the saved board would arrive in the middle
+      S.pages = [newScene({ color: '#ffffff', pattern: 'grid' })]; S.page = 0; setSurface('board');
+      const ok = {}, near = (a, b, d) => Math.abs(a - b) <= (d || 1), vw = () => ({ ...cur().view }), still = async () => { for (let i = 0; i < 150 && (glide || arrowRun); i++) await sleep(10); };
+      ok.hint = [...document.querySelectorAll('.toast')].some((t) => /whiteboard has no end|ללוח אין סוף/.test(t.textContent)) && !S.cfg.board.hint;
+      const block = (e) => { if (e.isTrusted) e.stopImmediatePropagation(); };
+      for (const n of ['pointermove', 'pointerdown', 'pointerup', 'wheel', 'keydown', 'keyup']) document.addEventListener(n, block, true);
+      const key = (type, k, o) => document.dispatchEvent(new KeyboardEvent(type, Object.assign({ key: k, code: k, bubbles: true, cancelable: true }, o || {})));
+      const press = (k, o) => { key('keydown', k, o); key('keyup', k, o); };
+      const wheel = (x, y, o) => live.dispatchEvent(new WheelEvent('wheel', Object.assign({ clientX: x, clientY: y, bubbles: true, cancelable: true }, o)));
+      const pixels = () => ctx.getImageData(0, 0, main.width, main.height).data.slice();
+      const same = async () => { await sleep(60); const a = pixels(); render(); const b = pixels(); let n = 0; for (let i = 0; i < a.length; i += 4) if (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]) > 100) n++; return n; }; // the seams of a partial repaint differ by a shade, never by more
+      const home = () => { glide = null; Object.assign(cur().view, { x: 0, y: 0, k: 1 }); S.sel.clear(); render(); };
+      setTool('pen'); setColor('#0a84ff');
+      // zoom: buttons and keys glide, quick presses add up, and the point under the mouse stays where it is
+      let c0 = toWorld(W / 2, H / 2); press('=', { ctrlKey: true }); press('=', { ctrlKey: true }); ok.glides = !!glide && cur().view.k < 1.5; await still();
+      let c1 = toWorld(W / 2, H / 2); ok.addsUp = near(cur().view.k, 1.5625, 0.001) && near(c0[0], c1[0]) && near(c0[1], c1[1]);
+      press('0', { ctrlKey: true, code: 'Digit0' }); await still(); ok.hundred = cur().view.k === 1;
+      c0 = toWorld(300, 200); wheel(300, 200, { deltaY: -100, wheelDeltaY: 120 }); wheel(300, 200, { deltaY: -100, wheelDeltaY: 120 }); await still();
+      c1 = toWorld(300, 200); ok.wheelZoom = near(cur().view.k, Math.exp(0.3), 0.001) && near(c0[0], c1[0]) && near(c0[1], c1[1]);
+      key('keyup', 'Control'); const size = S.sizes.pen; let v = vw(); wheel(300, 200, { deltaY: -12, wheelDeltaY: 14, ctrlKey: true }); ok.pinch = cur().view.k > v.k && S.sizes.pen === size;
+      key('keydown', 'Control', { ctrlKey: true }); wheel(300, 200, { deltaY: -100, wheelDeltaY: 120, ctrlKey: true }); ok.ctrlWheel = S.sizes.pen > size; S.sizes.pen = size;
+      home(); wheel(300, 200, { deltaY: 100, wheelDeltaY: -120, shiftKey: true }); await still(); ok.sideways = cur().view.x === -100 && cur().view.y === 0 && cur().view.k === 1;
+      home(); wheel(300, 200, { deltaX: 30, wheelDeltaX: -36, deltaY: 0 }); ok.touchpadSideways = near(cur().view.x, -30) && cur().view.y === 0;
+      home(); S.cfg.board.wheel = 'move'; key('keyup', 'Control'); wheel(300, 200, { deltaY: 100, wheelDeltaY: -120 }); await still(); ok.wheelMoves = cur().view.y === -100 && cur().view.k === 1;
+      key('keydown', 'Control', { ctrlKey: true }); wheel(300, 200, { deltaY: -100, wheelDeltaY: 120, ctrlKey: true }); await still(); ok.ctrlWheelZooms = cur().view.k > 1.1 && S.sizes.pen === size; key('keyup', 'Control');
+      S.cfg.board.wheel = 'zoom';
+      // arrow keys
+      home(); key('keydown', 'ArrowRight'); await sleep(50); key('keyup', 'ArrowRight'); await still(); ok.arrowTap = near(cur().view.x, -80, 6) && cur().view.y === 0;
+      home(); key('keydown', 'ArrowDown'); await sleep(450); key('keyup', 'ArrowDown'); await still(); info.held = Math.round(cur().view.y); ok.arrowHeld = cur().view.y < -150 && cur().view.x === 0; v = vw(); await sleep(60); ok.arrowStops = cur().view.y === v.y;
+      home(); press('ArrowUp', { shiftKey: true }); await still(); ok.shiftArrowZooms = near(cur().view.k, 1.25, 0.001);
+      home(); press('ArrowRight', { ctrlKey: true }); press('ArrowRight', { ctrlKey: true }); press('ArrowDown', { ctrlKey: true }); await still(); ok.byWindow = near(cur().view.x, -2 * W) && near(cur().view.y, -H);
+      home(); setTool('rect'); drag([[300, 300], [400, 360]]); setTool('select'); S.sel = new Set([cur().objects[0]]); const undos = cur().undo.length;
+      press('ArrowRight'); press('ArrowRight'); press('ArrowDown', { shiftKey: true }); let o = cur().objects[0]; ok.nudge = near(o.x1, 302, 0.01) && near(o.y1, 310, 0.01) && cur().undo.length === undos + 1 && S.sel.has(o) && cur().view.x === 0;
+      undo(); ok.nudgeUndo = cur().objects[0].x1 === 300 && cur().objects[0].y1 === 300;
+      // a shape drawn against the edge of the window goes on beyond it
+      home(); cur().objects = []; render(); setTool('rect');
+      const hold = async (x, y, ms) => { ev('pointermove', x, y); await sleep(ms); };
+      ev('pointerdown', W - 300, 200); await hold(W - 200, 260, 20); await hold(W - 2, 300, 900); ev('pointermove', W - 200, 320); ev('pointerup', W - 200, 320);
+      o = cur().objects[0]; v = vw(); info.pulled = Math.round(-v.x); ok.edgeShape = v.x < -100 && v.y === 0 && near(o.x1, W - 300) && near(o.x2, W - 200 - v.x); ok.edgeStops = (await sleep(80), cur().view.x === v.x);
+      home(); cur().objects = []; ev('pointerdown', W - 4, 300); await hold(W - 10, 340, 500); ev('pointerup', W - 10, 340); ok.startAtEdge = cur().view.x === 0;
+      // dragging a selection past the edge, on a light page and on one full of ink: the picture stays exact all the way
+      const ink = (n, x0, y0, col) => { const a = []; for (let i = 0; i < n; i++) { const pts = []; for (let j = 0; j < 90; j++) pts.push(x0 + (i % 12) * 60 + Math.cos(j / 6 + i) * 24 + j * 0.4, y0 + Math.floor(i / 12) * 60 + Math.sin(j / 5) * 24, 0.5); a.push({ t: 'stroke', pts, color: col, size: 3 }); } return a; };
+      for (const [name, n] of [['light', 6], ['heavy', 130]]) {
+        home(); const mine = ink(n, 300, 60, '#ff3b30'), rest = ink(n, 420, 90, '#34c759'); cur().objects = [...rest, ...mine]; render(); setTool('select'); S.sel = new Set(mine);
+        const f = MB.unionBounds(mine), x0 = Math.round(f.x + f.w / 2), y0 = Math.round(f.y + f.h / 2);
+        ev('pointerdown', x0, y0); await hold(x0 + 60, y0 + 20, 30); const layer = !!(G && G.layer); await hold(W - 1, y0 + 40, 1300);
+        const mid = cur().view.x; info[name + 'Layer'] = [layer, !!(G && G.layer)];
+        ev('pointermove', W - 60, y0 + 40); ev('pointerup', W - 60, y0 + 40); await still();
+        const now = MB.unionBounds(S.sel); info[name + 'Moved'] = [Math.round(-mid), Math.round(now.x - f.x)];
+        ok[name + 'Edge'] = mid < -300 && near(now.x - f.x, W - 60 - x0 - cur().view.x, 1) && near(now.y - f.y, 40, 1);
+        ok[name + 'Exact'] = (info[name + 'Diff'] = await same()) === 0;
+      }
+      ok.layerUsed = info.heavyLayer[0];
+      // moving the page while things change: the shifted picture and a complete repaint are the same
+      home(); for (let i = 0; i < 6; i++) { panBy(-37, 21); pushUndo(); requestDirty(paintBoxes([cur().objects[0]])); await sleep(30); } ok.shiftExact = (info.shiftDiff = await same()) === 0;
+      // the text being typed stays at its place on the page
+      home(); setTool('text'); ev('pointerdown', 400, 300); ev('pointerup', 400, 300); editing.el.textContent = 'שלום'; wheel(200, 200, { deltaY: -100, wheelDeltaY: 120 }); await still(); await sleep(40);
+      v = vw(); let r = editing.el.getBoundingClientRect(); ok.editorFollows = near(r.left, editing.x * v.k + v.x) && near(r.top, editing.y * v.k + v.y) && near(parseFloat(editing.el.style.fontSize), editing.fs * v.k, 0.1);
+      await flushSave(true); ok.savedWhileTyping = !!editing; commitText();
+      // the small map
+      cur().objects = [...ink(24, 200, 150, '#0a84ff'), { t: 'rect', x1: 2600, y1: 900, x2: 3300, y2: 1300, color: '#ff9500', size: 6, fill: true }, { t: 'text', x: -900, y: 1500, text: 'Hello', color: '#111111', fs: 160 }]; home(); S.tool = 'pen'; refreshUI(); await sleep(450);
+      const map = document.getElementById('boardmap'), back = document.getElementById('boardback'), mr = map.getBoundingClientRect(), apart = (n) => { const q = n.getBoundingClientRect(); return n.hidden || q.right <= mr.left || q.left >= mr.right || q.bottom <= mr.top || q.top >= mr.bottom; };
+      ok.mapShows = !map.hidden && mr.width > 150 && apart(toolbar) && apart(pagebar) && mr.right <= W && mr.bottom <= H;
+      const mc = map.querySelector('canvas'), col = () => { const d = mc.getContext('2d').getImageData(0, 0, mc.width, mc.height).data; let n = 0; for (let i = 0; i < d.length; i += 4) if (d[i] > 200 && d[i + 1] > 110 && d[i + 1] < 170 && d[i + 2] < 60) n++; return n; }; ok.mapHasDrawing = col() > 20;
+      const me = (type, x, y, b) => map.dispatchEvent(new PointerEvent(type, { clientX: x, clientY: y, pointerId: 11, pointerType: 'mouse', button: 0, buttons: b, bubbles: true }));
+      const mb = mc.getBoundingClientRect(); me('pointerdown', mb.right - 24, mb.top + mb.height * 0.62, 1); me('pointerup', mb.right - 24, mb.top + mb.height * 0.62, 0); await still(); v = vw(); ok.mapJumps = v.x < -1000 && v.k === 1;
+      const seenX = -cur().view.x; me('pointerdown', mb.right - 30, mb.top + mb.height * 0.62, 1); me('pointermove', mb.right - 60, mb.top + mb.height * 0.62, 1); me('pointermove', mb.right - 90, mb.top + mb.height * 0.62, 1); ok.mapDrags = -cur().view.x < seenX - 500; me('pointerup', mb.right - 90, mb.top + mb.height * 0.62, 0); await still();
+      map.dispatchEvent(new WheelEvent('wheel', { deltaY: 100, bubbles: true, cancelable: true })); await still(); ok.mapWheel = cur().view.k < 1;
+      ok.noBackWithMap = back.hidden; PB.map.click(); ok.mapHides = map.hidden && !S.cfg.board.map; home(); await sleep(40); ok.backHiddenAtHome = back.hidden;
+      press('ArrowUp', { ctrlKey: true }); press('ArrowUp', { ctrlKey: true }); await still(); await sleep(60); ok.backShows = !back.hidden; back.click(); await still(); await sleep(60); ok.backWorks = back.hidden;
+      home(); press('9', { ctrlKey: true, code: 'Digit9' }); await still(); const all = MB.unionBounds(cur().objects); v = vw(); ok.fitAll = all.x * v.k + v.x >= 0 && (all.x + all.w) * v.k + v.x <= W && (all.y + all.h) * v.k + v.y <= H && all.y * v.k + v.y >= 0;
+      PB.map.click(); ok.mapBack = !map.hidden && S.cfg.board.map;
+      S.cfg.zoom.animate = false; press('0', { ctrlKey: true, code: 'Digit0' }); ok.noAnimation = cur().view.k === 1 && !glide; S.cfg.zoom.animate = true;
+      S.editor = true; refreshUI(); ok.mapOffInEditor = map.hidden; S.editor = false; refreshUI();
+      setSurface('screen'); ok.mapOffOnScreen = map.hidden && back.hidden; setSurface('board');
+      // drawing on a board that is still being read from the disk: nothing gets lost
+      Object.assign(cur().view, { x: 100, y: 50, k: 2 }); await flushSave(); const saved = cur().objects.length; S.pages = [newScene({ color: '#ffffff', pattern: 'grid' })]; S.page = 0; boardLoading = null;
+      setTool('rect'); drag([[300, 300], [400, 360]]); await ensureBoardLoaded(); o = cur().objects[saved]; v = vw(); ok.earlyInk = v.k === 2 && cur().objects.length === saved + 1 && near(o.x1 * v.k + v.x, 300) && near(o.y2 * v.k + v.y, 360); undo(); ok.earlyUndo = cur().objects.length === saved;
+      fitView(); await still(); await sleep(420);
+      for (const n of ['pointermove', 'pointerdown', 'pointerup', 'wheel', 'keydown', 'keyup']) document.removeEventListener(n, block, true);
+      info.ok = ok; info.failed = Object.keys(ok).filter((k) => !ok[k]);
+      document.querySelectorAll('.toast').forEach((t) => t.remove());
+    } else if (stage === 'light') {
+      const sheet = document.getElementById('sheet'); if (sheet) sheet.remove();
+      closeModal(); closeFlyouts(); setMode('draw');
+      const ok = {}, was = S.cfg.general.theme, shade = () => getComputedStyle(toolbar).backgroundColor;
+      S.cfg.general.theme = 'dark'; applyTheme(); const dark = shade(); S.cfg.general.theme = 'light'; applyTheme(); ok.changes = shade() !== dark && document.documentElement.dataset.theme === 'light';
+      // every text of the menus and of the settings can be read: contrast of at least 4.5 against its window
+      const rgb = (c) => (c.match(/[\d.]+/g) || []).map(Number), lum = (c) => { const f = c.slice(0, 3).map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return f[0] * 0.2126 + f[1] * 0.7152 + f[2] * 0.0722; };
+      const over = (c, b) => { const a = c[3] === undefined ? 1 : c[3]; return [0, 1, 2].map((i) => c[i] * a + b[i] * (1 - a)); };
+      const poor = (root) => {
+        const bad = [];
+        for (const n of root.querySelectorAll('*')) {
+          if (![...n.childNodes].some((x) => x.nodeType === 3 && x.textContent.trim()) || !n.offsetParent || n.matches('.sw, .chip, option')) continue;
+          const st = []; for (let p = n; p; p = p.parentElement) st.push(rgb(getComputedStyle(p).backgroundColor));
+          let b = [255, 255, 255]; for (const c of st.reverse()) b = over(c, b);
+          const l1 = lum(over(rgb(getComputedStyle(n).color), b)), l2 = lum(b), k = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+          if (k < 4.5) bad.push(n.textContent.trim().slice(0, 30) + ' ' + k.toFixed(1));
+        }
+        return bad;
+      };
+      info.poor = {};
+      B.menu.click(); info.poor.menu = poor(toolbar); closeFlyouts();
+      B.color.click(); info.poor.colour = poor(toolbar); closeFlyouts();
+      for (const tab of ['general', 'capture', 'zoom', 'board', 'file', 'hotkeys']) { await MB.x.showSettings(tab); info.poor[tab] = poor($('#modal')); closeModal(); }
+      showHelp(); info.poor.help = poor($('#modal')); closeModal();
+      MB.x.search(); await sleep(80); info.poor.search = poor(document.getElementById('cmdk')); key2('Escape');
+      function key2(k) { document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: k, code: k, bubbles: true, cancelable: true })); }
+      toggleTimer(); info.poor.timer = poor(document.getElementById('timer')); closeTimer();
+      ok.readable = Object.values(info.poor).every((x) => !x.length);
+      ok.searchClosed = !S.search;
+      info.ok = ok; info.failed = Object.keys(ok).filter((k) => !ok[k]); info.was = was;
+      await MB.x.showSettings('zoom'); await sleep(80);
     } else if (stage === 'mirror') {
       closeModal();
       await MB.f.mirror();

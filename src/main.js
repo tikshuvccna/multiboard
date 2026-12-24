@@ -6,6 +6,7 @@ const os = require('os');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const helper = require('./helper');
+const livezoom = require('./livezoom');
 const I18N = require('./i18n');
 
 const selfTestDir = (process.argv.find((a) => a.startsWith('--selftest=')) || '').split('=')[1] || '';
@@ -77,8 +78,10 @@ function defaults() {
   return {
     hotkeyLayout: HOTKEY_LAYOUT,
     hotkeys,
-    general: { mode: 'ask', lang: 'auto', sleepWhenIdle: false, sleepAfter: 60, liteToolbar: true, startWithWindows: false, displayId: null, toolbar: { orient: 'v', dock: 'float', mini: false } },
+    general: { mode: 'ask', lang: 'auto', sleepWhenIdle: false, sleepAfter: 60, liteToolbar: true, startWithWindows: false, displayId: null, theme: 'dark', toolMark: true, toolbar: { orient: 'v', dock: 'float', mini: false } },
     capture: { output: 'editor', cursor: false, alwaysCopy: true, darken: true, delay: 0, sound: false, loupe: true, loupeZoom: 8, loupeGrid: true, history: true, fullDisplay: false },
+    zoom: { level: 2, animate: true, smooth: true, keys: true }, // the same options ZoomIt has
+    board: { map: true, wheel: 'zoom', hint: true }, // small map; what the mouse wheel does ('zoom' | 'move'); the first-visit hint is still to come
     file: {
       pattern: '%y-%m-%d %h %n %s', format: 'png', autoSave: false,
       folder: path.join(app.getPath('pictures'), 'MultiBoard'),
@@ -191,6 +194,20 @@ function registerHotkeys() {
     try { ok = globalShortcut.register(acc, fn); } catch { ok = false; }
     if (!ok) failedHotkeys.push(acc);
   }
+  lzTaken = [];
+  syncLiveZoomKeys();
+}
+// Ctrl+Up / Ctrl+Down change the level of the live zoom (as in ZoomIt). Other programs use these keys too, so they are
+// only taken while the live zoom is on.
+const LZ_KEYS = [['Ctrl+Up', 1], ['Ctrl+Down', -1]];
+let lzWanted = false, lzTaken = [];
+function syncLiveZoomKeys() {
+  for (const acc of lzTaken) { try { globalShortcut.unregister(acc); } catch { /* not registered */ } }
+  lzTaken = [];
+  if (!lzWanted || selfTestDir) return;
+  for (const [acc, dir] of LZ_KEYS) {
+    try { if (!globalShortcut.isRegistered(acc) && globalShortcut.register(acc, () => send('livezoom-step', dir))) lzTaken.push(acc); } catch { /* in use elsewhere */ }
+  }
 }
 // The pause key (F9 by default) is a plain key, so it is only taken from other programs while a recording runs.
 function syncPauseKey() {
@@ -270,6 +287,8 @@ async function grabWindowArea() {
 
 function createWindow() {
   const d = startDisplay();
+  passMode = true; overUi = pressed = false; uiRects = []; // nothing is known about the new window yet
+  lzWanted = false; syncLiveZoomKeys(); livezoom.off(false);
   win = new BrowserWindow({
     x: d.bounds.x,
     y: d.bounds.y,
@@ -300,7 +319,7 @@ function createWindow() {
   win.setMenu(null);
   win.loadFile(path.join(__dirname, 'app', 'index.html'));
   win.once('ready-to-show', () => {
-    win.setIgnoreMouseEvents(true, { forward: true });
+    if (passMode && !overUi) win.setIgnoreMouseEvents(true, { forward: true }); // a dialog may have asked for the mouse already
     win.showInactive();
     syncPoll();
   });
@@ -326,7 +345,7 @@ function runSelfTest() {
     try {
       await delay(900);
       const only = ((process.argv.find((a) => a.startsWith('--stages=')) || '').split('=')[1] || '').split(',').filter(Boolean);
-      for (const stage of only.length ? only : ['screen', 'flyout', 'board', 'select', 'shapes', 'tools', 'palette', 'settings', 'hbar', 'newtools', 'menus', 'menus2', 'dialogs', 'mirror', 'keys', 'search', 'searchall']) {
+      for (const stage of only.length ? only : ['screen', 'flyout', 'board', 'select', 'shapes', 'tools', 'palette', 'settings', 'hbar', 'newtools', 'menus', 'menus2', 'dialogs', 'mirror', 'keys', 'search', 'searchall', 'pointer', 'canvas', 'light']) {
         results[stage] = await win.webContents.executeJavaScript(`MB.selfTest(${JSON.stringify(stage)})`);
         await delay(450);
         const img = await win.webContents.capturePage();
@@ -389,23 +408,44 @@ function createTray() {
 let passMode = true;
 let uiRects = [];
 let overUi = false;
+// While a button is held on the toolbar or a menu, the window keeps the mouse, however far the pointer goes: otherwise a quick drag
+// would outrun the toolbar, the release of the button would go to another program, and the toolbar would stay stuck to the mouse.
+let pressed = false, outSince = 0;
+function onUiInput(_e, i) {
+  if (i.type === 'mouseDown') pressed = true;
+  else if (i.type === 'mouseUp') pressed = false;
+  else if (i.type === 'mouseMove') pressed = (i.modifiers || []).some((m) => /buttondown$/i.test(m)); // also puts right a release that got lost
+}
+function setOverUi(on) {
+  overUi = on; pressed = false; outSince = 0;
+  if (!win || win.isDestroyed()) return;
+  win.webContents.off('input-event', onUiInput);
+  if (on) win.webContents.on('input-event', onUiInput); // only while it matters: drawing itself is not slowed down
+}
 let pollTimer = null;
+const POLL_FAR = 40, POLL_NEAR = 12, NEAR = 160; // look more often when the pointer is close, so a quick click is not missed
 function syncPoll() {
   const need = passMode && uiRects.length > 0 && !!win && !win.isDestroyed() && win.isVisible();
-  if (need && !pollTimer) pollTimer = setInterval(pollCursor, 40);
-  else if (!need && pollTimer) {
-    clearInterval(pollTimer); pollTimer = null;
-    if (overUi && passMode && win && !win.isDestroyed()) { overUi = false; win.setIgnoreMouseEvents(true, { forward: true }); }
+  if (need && !pollTimer) pollTimer = setTimeout(pollCursor, 0);
+  else if (!need) {
+    clearTimeout(pollTimer); pollTimer = null;
+    if (overUi && passMode && win && !win.isDestroyed()) { setOverUi(false); win.setIgnoreMouseEvents(true, { forward: true }); }
   }
 }
 function pollCursor() {
+  pollTimer = null;
   if (!passMode || !win || win.isDestroyed() || !win.isVisible() || !uiRects.length) { syncPoll(); return; }
   const p = screen.getCursorScreenPoint();
   const b = win.getBounds();
-  const x = p.x - b.x, y = p.y - b.y, m = 6;
-  const over = uiRects.some((r) => x >= r.x - m && y >= r.y - m && x <= r.x + r.w + m && y <= r.y + r.h + m);
+  const x = p.x - b.x, y = p.y - b.y;
+  const within = (m) => uiRects.some((r) => x >= r.x - m && y >= r.y - m && x <= r.x + r.w + m && y <= r.y + r.h + m);
+  let over = pressed || within(6);
+  // Leaving takes effect after a tenth of a second: a quick drag is outside the toolbar before the news of the press gets here.
+  if (over) outSince = 0;
+  else if (overUi) { outSince = outSince || Date.now(); over = Date.now() - outSince < 100; }
+  pollTimer = setTimeout(pollCursor, over || within(NEAR) ? POLL_NEAR : POLL_FAR);
   if (over !== overUi) {
-    overUi = over;
+    setOverUi(over);
     if (over) win.setIgnoreMouseEvents(false);
     else win.setIgnoreMouseEvents(true, { forward: true });
   }
@@ -563,7 +603,7 @@ const pagesHtml = (pages) => {
 function registerIpc() {
   ipcMain.handle('ui-rects', (_e, rects) => {
     uiRects = Array.isArray(rects) ? rects : [];
-    syncPoll();
+    if (pollTimer) { clearTimeout(pollTimer); pollCursor(); } else syncPoll(); // act on it now: a drag may have begun
   });
 
   // ---- settings
@@ -717,7 +757,7 @@ function registerIpc() {
   ipcMain.handle('interactive', (_e, on) => {
     if (!win) return;
     passMode = !on;
-    overUi = false;
+    setOverUi(false);
     if (on) {
       win.setIgnoreMouseEvents(false);
       win.setFocusable(true);
@@ -731,6 +771,17 @@ function registerIpc() {
     }
     syncPoll();
   });
+
+  // Live zoom. The Windows magnifier always works on all screens together, so with more than one screen (and where Windows refuses)
+  // the answer is false, and the window enlarges a live picture of its own screen instead.
+  const lzCache = path.join(app.getPath('userData'), 'livezoom');
+  livezoom.onEnd(() => send('livezoom-ended'));
+  ipcMain.handle('lz-start', (_e, o) => (selfTestDir || screen.getAllDisplays().length > 1 ? false : livezoom.on(lzCache, o)));
+  ipcMain.handle('lz-set', (_e, n) => livezoom.level(+n || 1));
+  ipcMain.handle('lz-stop', (_e, animate) => livezoom.off(!!animate));
+  if (!selfTestDir) setTimeout(() => livezoom.prepare(lzCache), 30000);
+
+  ipcMain.handle('lz-keys', (_e, on) => { lzWanted = !!on; syncLiveZoomKeys(); });
 
   // keep the overlay out of screen captures (needed while it shows a live picture of the screen itself)
   ipcMain.handle('protect', (_e, on) => { if (win) win.setContentProtection(!!on); });
@@ -982,6 +1033,7 @@ function registerIpc() {
   ipcMain.handle('renderer-ready', () => {
     perf('renderer-ready');
     windowReady = true;
+    lzWanted = false; syncLiveZoomKeys(); livezoom.off(false); if (win) win.setContentProtection(false); // the page may have been loaded again while live zoom was on
     for (const [n, a] of pendingCmds.splice(0)) send(n, a);
   });
   ipcMain.handle('sleep-window', () => {
@@ -1034,7 +1086,7 @@ if (!selfTestDir && !app.requestSingleInstanceLock()) {
       quitReady = true; app.quit();
     });
   });
-  app.on('will-quit', () => helper.stop());
+  app.on('will-quit', () => { helper.stop(); livezoom.quit(); });
   app.on('second-instance', (_e, argv) => { if (!cliCommand(argv)) send('draw'); });
   app.whenReady().then(() => {
     perf('app-ready');

@@ -7,7 +7,7 @@ const CHANNELS = new Set([
   'boards-list', 'board-read', 'board-write', 'board-meta', 'board-delete', 'export-pdf', 'export-svg', 'print-images',
   'captures-list', 'capture-save-hist', 'capture-read-hist', 'capture-delete-hist', 'captures-clear',
   'settings-get', 'settings-set', 'settings-reset', 'pick-folder', 'pick-program', 'display-count', 'displays', 'set-display',
-  'ocr', 'protect', 'renderer-ready', 'sleep-window', 'win-active', 'pin-window', 'wc-start', 'wc-stop', 'wc-at', 'wc-up', 'scroll-step', 'scroll-esc', 'type-text', 'helper-warm', 'mirror-start', 'mirror-stop', 'mirror-state', 'source-id', 'rec-start', 'rec-chunk', 'rec-stop', 'show-item', 'hide', 'quit',
+  'ocr', 'protect', 'lz-keys', 'lz-start', 'lz-set', 'lz-stop', 'renderer-ready', 'sleep-window', 'win-active', 'pin-window', 'wc-start', 'wc-stop', 'wc-at', 'wc-up', 'scroll-step', 'scroll-esc', 'type-text', 'helper-warm', 'mirror-start', 'mirror-stop', 'mirror-state', 'source-id', 'rec-start', 'rec-chunk', 'rec-stop', 'show-item', 'hide', 'quit',
 ]);
 
 contextBridge.exposeInMainWorld('api', {

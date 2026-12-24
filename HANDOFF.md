@@ -29,6 +29,22 @@ rewrite before features are complete.
   simulated wheel scroll, simulated typing via SendInput, started lazily
   and stopped after 60s idle. Script path is rewritten to
   `app.asar.unpacked` when packaged.
+- Live zoom: Windows itself enlarges the screen (`src/livezoom.ps1` +
+  `src/livezoom.js`, Magnification API, own PowerShell process, compiled
+  once into `userData\livezoom`, stopped 10 min after the last use). With
+  more than one screen, or when Windows refuses, the window shows an
+  enlarged live video instead (`showPicture` in `extras.js`).
+- Dragging in mouse mode: while a button is held on the toolbar or a menu
+  the window keeps the mouse (`onUiInput` in `main.js`, `startDrag` in
+  `app.js`); never add a drag with plain pointer listeners.
+- The whiteboard has no edges: every page has a view `{x, y, k}` (2%–6400%).
+  Moving it goes through `panBy`, `glideTo`, `glideZoom` in `app.js` (any
+  other change of the view ends a glide); `watchEdge` moves the page while
+  something is dragged against the edge of the window; the small map and
+  the "Back to the drawing" button are in `boardnav.js` (settings:
+  `board.map`, `board.wheel`).
+- Colours of the interface are CSS variables (dark and light set at the top
+  of `style.css`); pictures beside the pointer are made in `pointer.js`.
 - Electron 45 clipboard API: `clipboard.write([new ClipboardItem({...})])`
   (async); `writeImage` no longer exists.
 - Coordinate conversion in main via `screen.screenToDipRect` /

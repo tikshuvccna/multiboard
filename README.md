@@ -1,6 +1,6 @@
 # MultiBoard
 
-One Windows app that combines screen annotation (Epic Pen / Ink2Go), zoom and demo tools (ZoomIt), screen capture and image editing (PicPick), and a whiteboard. Pressure-sensitive pen input, Hebrew and English interface.
+One Windows app that combines screen annotation (Epic Pen / Ink2Go), zoom and demo tools (ZoomIt), screen capture and image editing (PicPick), and an endless whiteboard (move, zoom, small map). Pressure-sensitive pen input, Hebrew and English interface.
 
 Built with Electron (plain JavaScript, no bundler).
 

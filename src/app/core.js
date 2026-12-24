@@ -637,7 +637,7 @@
     }
     ctx.setTransform(dpr * v.k, 0, 0, dpr * v.k, dpr * v.x, dpr * v.y);
     if (bg && bg.image) {
-      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingEnabled = !bg.sharp;
       ctx.imageSmoothingQuality = 'high';
       ctx.drawImage(bg.image, 0, 0, bg.w, bg.h);
     }

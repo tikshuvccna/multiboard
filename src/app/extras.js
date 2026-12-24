@@ -116,11 +116,10 @@
     rng.oninput();
     head.addEventListener('pointerdown', (e) => {
       if (e.target !== head && e.target.tagName !== 'B') return;
-      head.setPointerCapture(e.pointerId);
-      const r = box.getBoundingClientRect(), ox = e.clientX - r.left, oy = e.clientY - r.top;
-      const mv = (ev) => { box.style.left = ev.clientX - ox + 'px'; box.style.top = ev.clientY - oy + 'px'; box.style.right = 'auto'; A.queueRects(); };
-      const up = () => { head.removeEventListener('pointermove', mv); head.removeEventListener('pointerup', up); };
-      head.addEventListener('pointermove', mv); head.addEventListener('pointerup', up);
+      if (e.button !== 0) return;
+      const r = box.getBoundingClientRect(), ox = e.clientX - r.left, oy = e.clientY - r.top, { W, H } = A.dims();
+      // some of the title always stays on the screen, to drag it back with
+      A.startDrag(head, e, (ev) => { box.style.left = clamp(ev.clientX - ox, 60 - r.width, W - 60) + 'px'; box.style.top = clamp(ev.clientY - oy, 0, H - 30) + 'px'; box.style.right = 'auto'; A.queueRects(); });
     });
     mag = { stream, box };
     A.queueRects();
@@ -366,63 +365,96 @@
   // The window is excluded from capture while this runs, so it never films itself.
   // The point under the mouse stays under the mouse, so clicks land where they appear to.
   let lz = null;
+  // Windows itself enlarges the screen when it can (livezoom.ps1): nothing is captured, so the picture and the pointer are never behind.
+  // Otherwise a live picture of this screen is shown enlarged; it is always a little late.
+  let lzWait = null; // starting
   X.toggleLiveZoom = async () => {
-    if (lz) { stopLiveZoom(); return; }
-    let stream, src;
+    if (lz) { leaveLiveZoom(); return; }
+    if (lzWait) { lzWait = null; api.invoke('lz-stop', false); return; } // asked again while it was still starting: do not start
+    const me = (lzWait = {}), z = S.cfg.zoom, level = clamp(z.level || 2, 1.25, 8);
+    const slow = setTimeout(() => A.toast('Starting live zoom…', [], 1800), 700);
+    let native = false, pic = null;
     try {
-      src = await api.invoke('source-id');
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: false,
-        video: { mandatory: { chromeMediaSource: 'desktop', chromeMediaSourceId: src.id, minWidth: src.width, maxWidth: src.width, minHeight: src.height, maxHeight: src.height, maxFrameRate: 60 } },
-      });
-    } catch (err) { A.toast('Live zoom could not start: ' + (err.message || err)); return; }
+      native = await api.invoke('lz-start', { level, animate: z.animate, smooth: z.smooth });
+      if (!native && lzWait === me) pic = await livePicture();
+    } catch (err) { if (lzWait === me) A.toast('Live zoom could not start: ' + (err.message || err)); }
+    clearTimeout(slow);
+    if (lzWait !== me) { if (native) api.invoke('lz-stop', false); if (pic) endPicture(pic); return; }
+    lzWait = null;
+    if (!native && !pic) return;
+    const bar = el('div', 'ui hitui'), label = el('span');
+    bar.id = 'lzbar';
+    bar.append(el('b', '', 'Live zoom'), btn('−', () => X.liveZoomStep(-1), 'btn small'), label, btn('+', () => X.liveZoomStep(1), 'btn small'), btn('✕', () => leaveLiveZoom(), 'btn small'));
+    document.body.appendChild(bar);
+    lz = { native, pic, bar, label, k: 1, target: level, frames: 1 };
+    label.textContent = level.toFixed(1) + ' ×';
+    A.queueRects();
+    if (z.keys) api.invoke('lz-keys', true);
+    if (pic) showPicture();
+    A.toast(z.keys ? 'Live zoom is on — the screen keeps working. Ctrl+↑ and Ctrl+↓ change the level; the small bar or the shortcut stops it.' : 'Live zoom is on — the screen keeps working. Use the small bar or the shortcut to stop.', [], 4000);
+  };
+  async function livePicture() {
+    const src = await api.invoke('source-id');
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { mandatory: { chromeMediaSource: 'desktop', chromeMediaSourceId: src.id, minWidth: src.width, maxWidth: src.width, minHeight: src.height, maxHeight: src.height, maxFrameRate: 60 } },
+    });
     await api.invoke('protect', true);
-    const video = document.createElement('video');
+    const box = el('div'), video = document.createElement('video');
+    box.id = 'livezoom'; box.classList.toggle('sharp', !S.cfg.zoom.smooth);
     video.srcObject = stream; video.muted = true;
     await video.play();
-    const { W, H, dpr } = A.dims();
-    const cv = document.createElement('canvas');
-    cv.id = 'livezoom';
-    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
-    document.body.insertBefore(cv, document.body.firstChild);
-    const c = cv.getContext('2d');
-    const bar = el('div', 'ui hitui');
-    bar.id = 'lzbar';
-    const label = el('span');
-    const step = (f) => () => { lz.target = clamp(lz.target * f, 1.25, 8); };
-    bar.append(el('b', '', 'Live zoom'), btn('−', step(0.8), 'btn small'), label, btn('+', step(1.25), 'btn small'), btn('✕', () => stopLiveZoom(), 'btn small'));
-    document.body.appendChild(bar);
-    lz = { stream, cv, bar, k: 1, target: 2, frames: 0 };
-    A.queueRects();
-    const tick = async () => {
-      if (!lz) return;
-      try {
-        const pos = await api.invoke('cursor-pos');
-        if (!lz) return;
-        lz.k += (lz.target - lz.k) * 0.25;
-        const k = lz.k, vw = video.videoWidth, vh = video.videoHeight;
-        if (vw) {
-          const ww = src.fw * vw, wh = src.fh * vh;
-          const sx = src.ox * vw + (clamp(pos.x, 0, W) / W) * ww * (1 - 1 / k), sy = src.oy * vh + (clamp(pos.y, 0, H) / H) * wh * (1 - 1 / k);
-          c.imageSmoothingEnabled = true; c.imageSmoothingQuality = 'high';
-          c.drawImage(video, sx, sy, ww / k, wh / k, 0, 0, cv.width, cv.height);
-          label.textContent = k.toFixed(1) + ' ×';
-          lz.frames++;
-        }
-      } catch { /* closing */ }
-      if (lz) requestAnimationFrame(tick);
-    };
-    tick();
-    A.toast('Live zoom is on — the screen keeps working. Use the small bar or the shortcut to stop.', [], 4000);
-  };
-  function stopLiveZoom() {
-    if (!lz) return;
-    lz.stream.getTracks().forEach((t) => t.stop());
-    lz.cv.remove(); lz.bar.remove();
-    lz = null;
-    api.invoke('protect', false);
-    A.queueRects();
+    // the picture is of the whole screen; the window may cover a little less
+    const { W, H } = A.dims(), w = W / src.fw, h = H / src.fh;
+    video.style.width = w + 'px'; video.style.height = h + 'px';
+    box.appendChild(video);
+    document.body.insertBefore(box, document.body.firstChild);
+    return { stream, box, video, ox: src.ox * w, oy: src.oy * h };
   }
+  function endPicture(pic) {
+    pic.stream.getTracks().forEach((t) => t.stop());
+    pic.box.remove();
+    api.invoke('protect', false);
+  }
+  // the graphics card moves and enlarges the video, so a frame costs next to nothing
+  function showPicture() {
+    const me = lz, p = lz.pic, { W, H } = A.dims();
+    let pos = { x: W / 2, y: H / 2 }, asking = false, then = performance.now();
+    const tick = (now) => {
+      if (lz !== me) return;
+      requestAnimationFrame(tick);
+      if (!asking) { asking = true; api.invoke('cursor-pos').then((c) => { pos = c; }, () => {}).then(() => { asking = false; }); } // no frame waits for the answer
+      const dt = clamp(now - then, 0, 40); then = now;
+      me.k = S.cfg.zoom.animate && Math.abs(me.target - me.k) > 0.004 ? me.k + (me.target - me.k) * (1 - Math.exp(-dt / 60)) : me.target;
+      if (me.closing && me.k < 1.01) { X.stopLiveZoom(); return; }
+      const x = clamp(pos.x, 0, W), y = clamp(pos.y, 0, H); // the spot under the pointer stays where it is
+      p.video.style.transform = `translate(${x - (x + p.ox) * me.k}px, ${y - (y + p.oy) * me.k}px) scale(${me.k})`;
+      me.frames++;
+    };
+    requestAnimationFrame(tick);
+  }
+  X.liveZoomStep = (dir) => {
+    if (!lz || lz.closing) return;
+    lz.target = clamp(lz.target * (dir > 0 ? 1.25 : 0.8), 1.25, 8);
+    lz.label.textContent = lz.target.toFixed(1) + ' ×';
+    if (lz.native) api.invoke('lz-set', lz.target);
+  };
+  // glide back to normal size, then stop; asking a second time stops at once
+  function leaveLiveZoom() {
+    if (!lz) return;
+    if (lz.native || lz.closing || !S.cfg.zoom.animate) { X.stopLiveZoom(S.cfg.zoom.animate); return; }
+    lz.closing = true; lz.target = 1;
+  }
+  X.stopLiveZoom = (glide) => {
+    lzWait = null;
+    if (!lz) return;
+    const was = lz;
+    lz = null;
+    api.invoke('lz-keys', false);
+    if (was.native) api.invoke('lz-stop', !!glide); else endPicture(was.pic);
+    was.bar.remove();
+    A.queueRects();
+  };
   X.state = () => ({ liveZoom: lz ? lz.frames : 0, magnifier: !!mag });
 
   // ---- startup question: everything, or only capture / record / zoom ------------------
@@ -665,6 +697,9 @@
     check(g, 'In capture-only mode, show the small toolbar', cfg.general, 'liteToolbar');
     check(g, 'Start MultiBoard when Windows starts', cfg.general, 'startWithWindows');
     check(g, 'Free memory when idle (with no toolbar showing: after a quiet minute only the tray icon stays; the next shortcut brings it back in about a second)', cfg.general, 'sleepWhenIdle');
+    g = group(p, 'Appearance');
+    select(g, 'Theme', cfg.general, 'theme', [['dark', 'Dark'], ['light', 'Light'], ['auto', 'Match Windows']]);
+    check(g, 'While drawing, show the tool next to the mouse pointer', cfg.general, 'toolMark');
     g = group(p, 'Toolbar');
     select(g, 'Direction', cfg.general.toolbar, 'orient', [['v', 'Vertical'], ['h', 'Horizontal']]);
     select(g, 'Position', cfg.general.toolbar, 'dock', [['float', 'Free — drag it anywhere'], ['left', 'Docked left'], ['right', 'Docked right'], ['top', 'Docked top'], ['bottom', 'Docked bottom']]);
@@ -687,6 +722,26 @@
     check(g, 'Show the magnifier while selecting', cfg.capture, 'loupe');
     range(g, 'Zoom', cfg.capture, 'loupeZoom', 2, 16, ' ×');
     check(g, 'Show grid lines', cfg.capture, 'loupeGrid');
+
+    // Zoom: the options ZoomIt has
+    p = pane('zoom', 'Zoom');
+    g = group(p, 'Zoom the screen and live zoom');
+    const levels = [1.25, 1.5, 1.75, 2, 3, 4];
+    if (!levels.includes(cfg.zoom.level)) cfg.zoom.level = levels.reduce((a, b) => (Math.abs(b - cfg.zoom.level) < Math.abs(a - cfg.zoom.level) ? b : a), 2);
+    select(g, 'Magnification when zooming in', cfg.zoom, 'level', levels.map((n) => [n, n + ' ×']));
+    check(g, 'Animate zooming in and out', cfg.zoom, 'animate');
+    check(g, 'Smooth the zoomed picture (off: sharp pixels)', cfg.zoom, 'smooth');
+    g = group(p, 'Live zoom');
+    check(g, 'Ctrl+↑ and Ctrl+↓ change the level while live zoom is on (other programs do not get these two shortcuts until it ends)', cfg.zoom, 'keys');
+    g = group(p, 'While zoomed');
+    g.appendChild(el('p', 'dim', 'The mouse wheel or ↑ ↓ change the level, a click starts drawing, a right-click or Esc leaves.'));
+
+    // Whiteboard
+    p = pane('board', 'Whiteboard');
+    g = group(p, 'Moving around the whiteboard');
+    select(g, 'The mouse wheel', cfg.board, 'wheel', [['zoom', 'Zooms in and out'], ['move', 'Moves the page (Ctrl+wheel zooms)']]);
+    check(g, 'Show the small map', cfg.board, 'map');
+    g.appendChild(el('p', 'dim', 'The whiteboard has no end. Move around by dragging with the right mouse button, with Space and the mouse, or with the arrow keys. Shift+wheel moves sideways, and Ctrl with an arrow key moves by a whole window.'));
 
     // Files
     p = pane('file', 'Files');

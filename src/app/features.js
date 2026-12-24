@@ -40,6 +40,7 @@
     hold(false);
   }
   F.captureControl = async () => {
+    MB.x.stopLiveZoom();
     if (wc) { wcEnd(); return; }
     A.closeFlyouts();
     try { await api.invoke('wc-start'); } catch (err) { A.toast('Window-control capture could not start: ' + (err.message || err)); return; }
@@ -107,6 +108,7 @@
   let scrollAbort = false;
   F.cancelScroll = () => { scrollAbort = true; };
   F.scrollCapture = async (rect) => {
+    MB.x.stopLiveZoom();
     scrollAbort = false;
     hold(true);
     clearToasts();
@@ -204,11 +206,8 @@
     box.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
       e.stopPropagation();
-      box.setPointerCapture(e.pointerId);
       const ox = e.clientX - cam.x, oy = e.clientY - cam.y;
-      const mv = (ev) => { cam.x = ev.clientX - ox; cam.y = ev.clientY - oy; camLayout(); };
-      const up = () => { box.removeEventListener('pointermove', mv); box.removeEventListener('pointerup', up); save(); };
-      box.addEventListener('pointermove', mv); box.addEventListener('pointerup', up);
+      A.startDrag(box, e, (ev) => { if (!cam) return; cam.x = ev.clientX - ox; cam.y = ev.clientY - oy; camLayout(); }, () => { if (cam) save(); });
     });
     box.addEventListener('wheel', (e) => { e.preventDefault(); cam.size = clamp(cam.size * (e.deltaY < 0 ? 1.08 : 0.93), 90, 520); camLayout(); save(); }, { passive: false });
     box.addEventListener('contextmenu', (e) => {
@@ -331,11 +330,8 @@
     box.addEventListener('pointerdown', (e) => {
       if (e.button !== 0 || e.target === closeBtn) return;
       e.stopPropagation();
-      box.setPointerCapture(e.pointerId);
       const ox = e.clientX - p.x, oy = e.clientY - p.y;
-      const mv = (ev) => { p.x = ev.clientX - ox; p.y = ev.clientY - oy; layout(); };
-      const up = () => { box.removeEventListener('pointermove', mv); box.removeEventListener('pointerup', up); };
-      box.addEventListener('pointermove', mv); box.addEventListener('pointerup', up);
+      A.startDrag(box, e, (ev) => { p.x = ev.clientX - ox; p.y = ev.clientY - oy; layout(); });
     });
     box.addEventListener('wheel', (e) => {
       e.preventDefault(); e.stopPropagation();

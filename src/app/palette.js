@@ -35,7 +35,7 @@
     'Colour picker': 'eyedropper hex rgb טפטפת דגימה', 'Colour palette & codes': 'hex rgb hsl קוד', 'Magnifier': 'loupe lens זום לופה',
     'Webcam bubble': 'camera face video מצלמה פנים וידאו', 'Pin / unpin active window': 'always on top תמיד למעלה נעיצה נעץ', 'DemoType — type prepared text': 'auto type הקלדה אוטומטית', 'DemoType text…': 'הקלדה אוטומטית',
     'DemoMirror — show on another screen': 'projector duplicate מקרן שיקוף שכפול מסך',
-    'Pen': 'draw brush עיפרון מכחול ציור', 'Highlighter': 'marker yellow טוש סימון הדגשה זרחן', 'Eraser': 'rubber delete גומי מחיקה', 'Select': 'move arrow חץ הזזה סימון', 'Hand': 'pan move יד הזזה גרירה', 'Text': 'type write כתיבה הקלדה מילים',
+    'Pen': 'draw brush עיפרון מכחול ציור', 'Highlighter': 'marker yellow טוש סימון הדגשה זרחן', 'Eraser': 'rubber delete גומי מחיקה', 'Select': 'move arrow חץ הזזה סימון', 'Hand': 'pan move canvas יד הזזה גרירה קנבס', 'Text': 'type write כתיבה הקלדה מילים',
     'Sticky note': 'post-it memo ממו מדבקה פתקית', 'Laser pointer': 'dot נקודה אדומה', 'Spotlight': 'focus dark פוקוס החשכה אור', 'Numbered step': 'counter 123 מספרים מונה', 'Picture stamps…': 'sticker emoji check מדבקות אימוג׳י וי',
     'Blur / pixelate area': 'hide censor pixel mosaic צנזור הסתרת פרטים', 'Paint bucket — fill a shape, loop, note or picture': 'fill מילוי צביעה', 'Crosshair & measure': 'distance pixels size מרחק אורך פיקסלים',
     'Protractor (angle)': 'degrees מעלות זוויות', 'Ruler (straight edge)': 'line cm סרגל קו ישר ס״מ', 'Ink to shape': 'recognise smart צורות חכם תיקון זיהוי', 'Fading ink': 'disappear temporary נעלם זמני', 'Hide ink on screen': 'eye clean הסתרה עין',
@@ -48,7 +48,11 @@
     'All whiteboards…': 'gallery manage גלריה ניהול רשימה', 'New whiteboard': 'create יצירה', 'Open project…': 'file load קובץ טעינה', 'Save project…': 'file backup קובץ גיבוי',
     'Settings…': 'options preferences אפשרויות העדפות', 'Shortcuts & help': 'keys keyboard מקשים מקלדת מדריך', 'Choose screen…': 'monitor display צג מסך שני', 'Hide MultiBoard': 'minimise מזעור', 'Quit': 'exit close סגירה לסגור לצאת',
     'Reset toolbar position': 'lost move אבד נעלם מיקום', 'Show / hide the toolbar': 'bar פס כלים', 'Shrink the toolbar to one button': 'mini small מזעור קטן',
+    'Settings: Zoom': 'magnification level zoomit animation smooth הגדלה זום רמה אנימציה החלקה', 'Animate zooming in and out': 'zoom animation smooth זום תנועה', 'Smooth the zoomed picture (off: sharp pixels)': 'zoom pixels זום פיקסלים חד',
+    'While drawing, show the tool next to the mouse pointer': 'cursor mark icon סמן עכבר סימון צורה', 'Light mode': 'dark white bright theme appearance day night בהיר כהה לילה יום ערכת נושא עיצוב מראה',
     'Settings: Hotkeys': 'keyboard shortcuts change מקשים מקלדת קיצורים שינוי', 'Settings: General': 'language hebrew english startup שפה עברית אנגלית הפעלה התחלה', 'Settings: Capture': 'screenshot output delay צילום פלט השהיה', 'Settings: Files': 'folder name format תיקייה שם פורמט',
+    'Fresh space on the right': 'canvas infinite move pan side קנבס ענק אינסופי הזזה הצידה ימינה', 'Fresh space on the left': 'canvas infinite move pan side קנבס ענק אינסופי הזזה הצידה שמאלה', 'Fresh space below': 'canvas infinite move pan down קנבס ענק הזזה למטה', 'Fresh space above': 'canvas infinite move pan up קנבס ענק הזזה למעלה',
+    'Small map of the whiteboard': 'canvas infinite overview minimap navigate קנבס ענק אינסופי ניווט מפה', 'Settings: Whiteboard': 'canvas wheel mouse map קנבס גלגלת עכבר מפה',
     'Zoom in': 'bigger enlarge זום גדול', 'Zoom out': 'smaller זום קטן', 'Zoom to 100%': 'reset actual איפוס זום גודל מקורי', 'Fit everything on screen': 'all זום הכל',
     'See-through board — the live screen stays visible behind it': 'transparent opacity שקיפות שקוף', 'Crop': 'cut trim גזירה לחתוך', 'Grayscale': 'black white שחור לבן',
     'Resize…': 'size scale הקטנה הגדלה מידות', 'Rotate 90°': 'turn', 'Original number-key colours': 'reset איפוס צבעים',
@@ -94,7 +98,11 @@
       add('View', 'plus', 'Zoom in', 'Ctrl +', () => C.zoomBy(1.25));
       add('View', 'minus', 'Zoom out', 'Ctrl −', () => C.zoomBy(0.8));
       add('View', 'zoom', 'Zoom to 100%', 'Ctrl+0', () => C.zoomTo(100));
-      if (onBoard) add('View', 'region', 'Fit everything on screen', '', C.fitView);
+      if (onBoard) {
+        add('View', 'region', 'Fit everything on screen', 'Ctrl+9', C.fitView);
+        for (const [ic, label, key, x, y] of [['next', 'Fresh space on the right', 'Ctrl+→', 1, 0], ['prev', 'Fresh space on the left', 'Ctrl+←', -1, 0], ['back', 'Fresh space below', 'Ctrl+↓', 0, 1], ['front', 'Fresh space above', 'Ctrl+↑', 0, -1]]) add('View', ic, label, key, () => C.screenStep(x, y));
+        add('View', 'map', 'Small map of the whiteboard', '', MB.nav.toggle, { check: S.cfg.board.map });
+      }
     }
     add('Whiteboards', 'plus', 'New whiteboard', '', C.newBoard);
     C.BOARD_BGS.forEach((c, i) => add('Board background', '', bare(C.BG_NAMES[i]), i === 0 ? 'W' : i === 1 ? 'K' : '', () => C.boardWith(() => C.setBoardBg(c)), { chip: c, words: 'board background לוח רקע' }));
@@ -122,9 +130,10 @@
     for (const [d, label] of [['left', 'Docked left'], ['right', 'Docked right'], ['top', 'Docked top'], ['bottom', 'Docked bottom'], ['float', 'Free — drag it anywhere']]) {
       add('Toolbar', 'window', label, '', bar((t) => { t.dock = d; t.mini = false; }), { check: S.cfg.general.toolbar.dock === d, words: 'toolbar סרגל כלים' });
     }
-    for (const [tab, label] of [['general', 'Settings: General'], ['capture', 'Settings: Capture'], ['file', 'Settings: Files'], ['hotkeys', 'Settings: Hotkeys']]) add('Settings', 'gear', label, '', () => X.showSettings(tab));
-    for (const [part, key, label] of [['capture', 'cursor', 'Include the mouse pointer in screenshots'], ['capture', 'sound', 'Play a sound when capturing'], ['capture', 'loupe', 'Show the magnifier while selecting'], ['file', 'autoSave', 'Automatically save every capture']]) {
-      add('Settings', 'gear', label, '', () => { const o = S.cfg[part]; o[key] = !o[key]; A.saveCfg(); A.toast(`${label}: ${o[key] ? 'on' : 'off'}`, [], 2200); }, { check: !!S.cfg[part][key] });
+    for (const [tab, label] of [['general', 'Settings: General'], ['capture', 'Settings: Capture'], ['zoom', 'Settings: Zoom'], ['board', 'Settings: Whiteboard'], ['file', 'Settings: Files'], ['hotkeys', 'Settings: Hotkeys']]) add('Settings', 'gear', label, '', () => X.showSettings(tab));
+    for (const [part, key, label] of [['capture', 'cursor', 'Include the mouse pointer in screenshots'], ['capture', 'sound', 'Play a sound when capturing'], ['capture', 'loupe', 'Show the magnifier while selecting'], ['file', 'autoSave', 'Automatically save every capture'],
+      ['zoom', 'animate', 'Animate zooming in and out'], ['zoom', 'smooth', 'Smooth the zoomed picture (off: sharp pixels)'], ['general', 'toolMark', 'While drawing, show the tool next to the mouse pointer']]) {
+      add('Settings', 'gear', label, '', () => { const o = S.cfg[part]; o[key] = !o[key]; A.saveCfg(); A.showPointer(); A.toast(`${label}: ${o[key] ? 'on' : 'off'}`, [], 2200); }, { check: !!S.cfg[part][key] });
     }
     A.keyColors.forEach(([k, c]) => add('Number keys', '', `Put this colour on key ${k}`, k, () => A.setKeyColor(k, S.color), { chip: c, quiet: true, words: 'assign customise colour שיוך התאמה צבע מקש' }));
     if (A.keyColorsChanged()) add('Number keys', 'repeat', 'Original number-key colours', '', A.resetKeyColors);
@@ -424,9 +433,12 @@
   };
   X.search.label = SELF;
   X.search.all = () => { // self-test: everything that can be found, and gaps in the word list or the translation
-    collect();
-    const labels = new Set(items.map((it) => it.label.replace(/^(Fading ink): .*/, '$1'))), list = items.map((it) => it.label);
-    const onlyNow = ['Exit zoom', 'Stop recording', 'Pause recording', 'Zoom in', 'Zoom out', 'Zoom to 100%', 'Fit everything on screen', 'Original number-key colours'];
+    const was = S.surface, list = [];
+    let every = [];
+    for (const s of ['board', 'screen']) { S.surface = s; collect(); every = every.concat(items); } // some commands only exist on the whiteboard
+    S.surface = was; list.push(...items.map((it) => it.label)); items = every;
+    const labels = new Set(items.map((it) => it.label.replace(/^(Fading ink): .*/, '$1')));
+    const onlyNow = ['Exit zoom', 'Stop recording', 'Pause recording', 'Original number-key colours'];
     const r = { items: list, unused: Object.keys(WORDS).filter((k) => !labels.has(k) && !onlyNow.includes(k)), untranslated: [...new Set(items.flatMap((it) => [it.label, it.group]))].filter((s) => I.translate(s) === s && s !== 'MultiBoard') };
     items = [];
     return r;
