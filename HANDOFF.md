@@ -13,8 +13,7 @@ conversion to Rust for Windows, Mac and Linux. Do not start the Rust
 rewrite before features are complete.
 
 ## Repo
-- Local: `e:\Multi Board`
-- GitHub (private): https://github.com/tikshuvccna/multiboard
+- GitHub (public — nothing private belongs in this file): https://github.com/tikshuvccna/multiboard
 - Branch `main` tracks `origin/main`.
 - `dist/` and `node_modules/` are gitignored (installers are not in the
   repo — rebuild with `npm install` && `npm run dist`, or ask to attach
@@ -86,18 +85,8 @@ rewrite before features are complete.
 - Settings JSON for test copies must be UTF-8 **without BOM** (PowerShell
   `Set-Content -Encoding utf8` adds a BOM → app silently falls back to
   defaults; use `[IO.File]::WriteAllText` with `UTF8Encoding($false)`).
-- User's Windows is Hebrew, two 1920×1080 screens; real screens may show
-  private chats — delete any screenshots of the real screen after
-  reviewing, and prefer capturing only the app's own windows in tests.
+- Capture only the app's own windows in tests, and never keep a picture of
+  the real screen.
 - Kill test copies only by filtering `electron.exe` whose
   `ExecutablePath` is under `Multi Board` — never a blanket "stop all
   electron.exe" (hits unrelated apps).
-
-## Unrelated side task this session
-A security pass was done on the user's other site, `escapro.co.il`, at
-their request (login pages, admin-shell flash on unauthenticated
-`/admin`, rate-limiting check). No secrets were found exposed; the one
-open suggestion is adding server-side middleware so the admin shell
-doesn't flash before redirecting an unauthenticated visitor to
-`/admin/login`, and adding login rate-limiting. No code changes were
-made to that site.
