@@ -17,7 +17,7 @@ npm start
 npm run dist
 ```
 
-Produces a setup installer and a portable `.exe` in `dist/` (unsigned).
+Produces a setup installer, a portable `.exe` and a `.zip` in `dist/` (unsigned).
 
 ## Notes
 
