@@ -8,7 +8,7 @@ const path = require('path');
 const script = path.join(__dirname, 'livezoom.ps1').replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
 const args = (cache) => ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-Cache', cache];
 
-let proc = null, lastCache = '', idle = null, answer = null, wanted = false, running = false, onEnd = () => {};
+let proc = null, lastCache = '', idle = null, answer = null, wanted = false, running = false, onEnd = () => {}, onView = () => {};
 
 function write(line) { try { proc.stdin.write(line + '\n'); } catch { /* it has gone */ } }
 function start(cache) {
@@ -23,6 +23,7 @@ function start(cache) {
       if (proc !== me) continue;
       const line = buf.slice(0, i).trim();
       if (line === 'on') { running = wanted; if (answer) answer(true); }
+      else if (line.startsWith('view ')) { if (wanted) { const [x, y, width, height] = line.split(' ').slice(1).map(Number); onView({ x, y, width, height }); } }
       else if (line.startsWith('fail')) { if (answer) answer(false); else gone(); }
     }
   });
@@ -47,10 +48,11 @@ function on(cache, o) {
   return new Promise((res) => {
     const timer = setTimeout(() => { quit(); answer = null; res(false); }, 15000);
     answer = (ok) => { clearTimeout(timer); answer = null; res(ok); };
-    write(`go ${o.level} ${o.animate ? 1 : 0} ${o.smooth ? 1 : 0}`);
+    write(`go ${o.level} ${o.animate ? 1 : 0} ${o.smooth ? 1 : 0} ${o.fixed ? 1 : 0}`);
   });
 }
 const level = (n) => { if (proc) write(`set ${n}`); };
+const fix = (yes) => { if (proc) write(`fix ${yes ? 1 : 0}`); }; // hold the picture still, or follow the pointer again
 function off(animate) {
   wanted = running = false;
   if (answer) answer(false);
@@ -73,4 +75,4 @@ function prepare(cache) {
     p.on('error', () => { /* it will be compiled when it is needed */ });
   });
 }
-module.exports = { on, level, off, quit, prepare, onEnd: (fn) => { onEnd = fn; } };
+module.exports = { on, level, fix, off, quit, prepare, onEnd: (fn) => { onEnd = fn; }, onView: (fn) => { onView = fn; } };

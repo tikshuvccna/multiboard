@@ -62,8 +62,11 @@
     const { W, H } = A.dims();
     const m = el('div', 'radial ui hitui');
     m.style.width = m.style.height = R_ALL * 2 + 'px';
-    m.style.left = clamp(x, R_ALL + 4, Math.max(R_ALL + 4, W - R_ALL - 4)) - R_ALL + 'px';
-    m.style.top = clamp(y, R_ALL + 4, Math.max(R_ALL + 4, H - R_ALL - 4)) - R_ALL + 'px';
+    // in a fixed zoom only a part of the window is seen: open there, at the usual size
+    const v = (X.seenPart && X.seenPart()) || { x: 0, y: 0, w: W, h: H }, s = v.w / W, r = (R_ALL + 4) * s;
+    const mid = (n, from, to) => clamp(n, from + r, Math.max(from + r, to - r)) - R_ALL + 'px';
+    m.style.left = mid(x, v.x, Math.min(W, v.x + v.w)); m.style.top = mid(y, v.y, Math.min(H, v.y + v.h));
+    if (s !== 1) m.style.transform = `scale(${s})`;
 
     // tools
     TOOLS.forEach(([id, ic, key, label], i) => {

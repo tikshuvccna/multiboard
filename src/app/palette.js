@@ -12,10 +12,10 @@
   // ---- what can be found ------------------------------------------------------------------
   const GROUPS = ['Main modes', 'Screenshots', 'Colours & magnifier', 'Zoom', 'Screen recording', 'Presenting', 'Tools', 'Shapes and lines', 'Colours', 'Ink style', 'Edit',
     'Pages', 'This page', 'All pages', 'Whiteboards', 'Board background', 'View', 'Picture', 'Toolbar', 'MultiBoard', 'Settings', 'Number keys'];
-  const MODES = ['Draw on the screen (on / off)', 'Whiteboard on / off', 'Zoom the screen', 'Exit zoom', 'Live zoom (screen keeps moving)', 'Record the screen', 'Stop recording', 'Break timer', 'Back to the mouse cursor'];
+  const MODES = ['Draw on the screen (on / off)', 'Whiteboard on / off', 'Zoom the screen', 'Exit zoom', 'Live zoom (screen keeps moving)', 'Fixed zoom (the picture stays still)', 'Record the screen', 'Stop recording', 'Break timer', 'Back to the mouse cursor'];
   // menu rows that belong with the main modes when everything is listed
   const REGROUP = {
-    'Zoom the screen': 'Main modes', 'Exit zoom': 'Main modes', 'Live zoom (screen keeps moving)': 'Main modes', 'Record the screen': 'Main modes', 'Stop recording': 'Main modes', 'Break timer': 'Main modes',
+    'Zoom the screen': 'Main modes', 'Exit zoom': 'Main modes', 'Live zoom (screen keeps moving)': 'Main modes', 'Fixed zoom (the picture stays still)': 'Main modes', 'Record the screen': 'Main modes', 'Stop recording': 'Main modes', 'Break timer': 'Main modes',
     'New page': 'Pages', 'Delete all pages': 'Pages',
   };
   // other words people may look for
@@ -24,6 +24,7 @@
     'Whiteboard on / off': 'board לוח ציור לבן מחיק',
     'Back to the mouse cursor': 'mouse cursor exit stop סמן עכבר יציאה הפסקה רגיל לצאת',
     'Zoom the screen': 'magnify enlarge freeze זום הגדלה הקפאה להגדיל', 'Exit zoom': 'זום', 'Live zoom (screen keeps moving)': 'זום חי magnify',
+    'Fixed zoom (the picture stays still)': 'זום קבוע נעול יציב סטטי לא זז magnify lock still static steady hold',
     'Record the screen': 'video movie capture mp4 וידאו סרטון הסרטה להקליט', 'Stop recording': 'video וידאו סרטון', 'Record a region…': 'video וידאו סרטון חלק',
     'Pause recording': 'video הפסקה', 'Record microphone': 'sound audio voice mic קול שמע סאונד',
     'Break timer': 'countdown clock stopwatch שעון עצר סטופר ספירה לאחור הפסקה זמן',
@@ -38,7 +39,7 @@
     'Pen': 'draw brush עיפרון מכחול ציור', 'Highlighter': 'marker yellow טוש סימון הדגשה זרחן', 'Eraser': 'rubber delete גומי מחיקה', 'Select': 'move arrow חץ הזזה סימון', 'Hand': 'pan move canvas יד הזזה גרירה קנבס', 'Text': 'type write כתיבה הקלדה מילים',
     'Sticky note': 'post-it memo ממו מדבקה פתקית', 'Laser pointer': 'dot נקודה אדומה', 'Spotlight': 'focus dark פוקוס החשכה אור', 'Numbered step': 'counter 123 מספרים מונה', 'Picture stamps…': 'sticker emoji check מדבקות אימוג׳י וי',
     'Blur / pixelate area': 'hide censor pixel mosaic צנזור הסתרת פרטים', 'Paint bucket — fill a shape, loop, note or picture': 'fill מילוי צביעה', 'Crosshair & measure': 'distance pixels size מרחק אורך פיקסלים',
-    'Protractor (angle)': 'degrees מעלות זוויות', 'Ruler (straight edge)': 'line cm סרגל קו ישר ס״מ', 'Ink to shape': 'recognise smart צורות חכם תיקון זיהוי', 'Fading ink': 'disappear temporary נעלם זמני', 'Hide ink on screen': 'eye clean הסתרה עין',
+    'Protractor (angle)': 'degrees מעלות זוויות', 'Ruler (straight edge)': 'line cm סרגל קו ישר ס״מ', 'Ink to shape': 'recognise smart צורות חכם תיקון זיהוי', 'Fading ink': 'disappear temporary נעלם זמני נמחק לבד', 'Hide ink on screen': 'eye clean הסתרה עין',
     'Filled shapes': 'fill solid מילוי', 'Menu of colours and tools': 'round radial wheel עגול מהיר',
     'Undo': 'back cancel חזרה אחורה לבטל', 'Redo': 'forward קדימה', 'Erase the page': 'clear delete ניקוי נקה מחק הכל', 'Select all': 'הכל סימון', 'Duplicate': 'copy clone עותק', 'Delete the selected objects': 'remove הסרה',
     'Thicker': 'size width bigger עובי גודל גדול רוחב', 'Thinner': 'size width smaller עובי גודל קטן רוחב',
@@ -76,6 +77,7 @@
     for (const sh of C.SHAPES) add('Shapes and lines', sh, bare(C.SHAPE_NAMES[sh]), A.toolKey(sh), () => A.setTool(sh));
     for (const [k, c, name] of A.keyColors) add('Colours', '', name, k, () => paintWith(c), { chip: c, words: 'colour color צבע' });
     for (const [id, label] of C.FX) add('Ink style', 'fxi', label, '', () => { drawAgain(); C.setFx(id); }, { check: S.fx === id });
+    for (const n of C.FADES) add('Ink style', 'timer', `Fading ink: ${n ? n + ' s' : 'off'}`, '', () => { if (n) drawAgain(); C.setFade(n); }, { check: S.fade === n });
     // Edit
     add('Edit', 'undo', 'Undo', 'Ctrl+Z', A.undo);
     add('Edit', 'redo', 'Redo', 'Ctrl+Y', A.redo);
@@ -227,7 +229,7 @@
   const labelWords = (s) => { const w = words(norm(s)); return w.concat(w.filter((x) => x.length >= 4 && x[0] === 'ה').map((x) => x.slice(1))); };
   function prepare(it) {
     const other = it.he || I.translate(it.label);
-    if (it.id === undefined) it.id = it.group + '/' + it.label.replace(/^(Fading ink): .*/, '$1'); // the same entry, whatever it is set to
+    if (it.id === undefined) it.id = it.group + '/' + it.label;
     it.text = it.text || T(it.label);
     it.wLabel = labelWords(it.label + ' ' + other);
     it.wMore = words(norm((it.words || '') + ' ' + (WORDS[it.label] || WORDS[it.label.replace(/: .*$/, '')] || '')));

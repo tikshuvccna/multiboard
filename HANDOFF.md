@@ -33,9 +33,18 @@ rewrite before features are complete.
   once into `userData\livezoom`, stopped 10 min after the last use). With
   more than one screen, or when Windows refuses, the window shows an
   enlarged live video instead (`showPicture` in `extras.js`).
+- Fixed zoom (`Shift+Alt+F`): the same Windows magnifier, but the picture
+  stays still and the pointer is kept inside the part that is seen
+  (`fix` / `view` lines of `livezoom.ps1`). `body.lzfixed` puts the small
+  bar and the messages there. With more than one screen it is the frozen
+  zoom, held still (`fixedZoom` in `app.js`), because a click on an
+  enlarged video would land on something else than what is seen.
 - Dragging in mouse mode: while a button is held on the toolbar or a menu
   the window keeps the mouse (`onUiInput` in `main.js`, `startDrag` in
   `app.js`); never add a drag with plain pointer listeners.
+- Fading ink (`fading()` in `app.js`): everything drawn, typed or stamped
+  on the screen, frozen zoom included, never on a whiteboard; the choice is
+  kept in the `prefs` of the page.
 - The whiteboard has no edges: every page has a view `{x, y, k}` (2%–6400%).
   Moving it goes through `panBy`, `glideTo`, `glideZoom` in `app.js` (any
   other change of the view ends a glide); `watchEdge` moves the page while

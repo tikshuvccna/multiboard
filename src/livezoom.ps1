@@ -1,8 +1,9 @@
 # Live zoom with the magnifier that is built into Windows (Magnification API), the way ZoomIt and the Windows Magnifier do it.
 # Windows itself enlarges the finished picture of the screen, so nothing is captured or painted again: the picture and the
 # pointer are never behind, and it costs almost no processor time.
-# Lines on stdin:  "go <level> <animate 0|1> <smooth 0|1>", "set <level>", "off <animate 0|1>"; the end of stdin ends everything.
-# Lines on stdout: "on", "fail <reason>", "closed".
+# The picture follows the pointer, or (fixed) stays where it is; the pointer then cannot leave the part that is seen.
+# Lines on stdin:  "go <level> <animate 0|1> <smooth 0|1> <fixed 0|1>", "set <level>", "fix <0|1>", "off <animate 0|1>"; the end of stdin ends everything.
+# Lines on stdout: "on", "fail <reason>", "closed", and while fixed "view <x> <y> <width> <height>": the part of the screen that is seen.
 param([string]$Cache = '', [switch]$BuildOnly)
 $ErrorActionPreference = 'Stop'
 $source = @'
@@ -19,13 +20,18 @@ public static class MultiBoardLiveZoom {
   [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
   [DllImport("user32.dll")] static extern bool GetCursorPos(out PT p);
+  [DllImport("user32.dll")] static extern int GetSystemMetrics(int i);
+  [DllImport("user32.dll")] static extern bool GetClipCursor(out RC r);
+  [DllImport("user32.dll")] static extern bool ClipCursor(ref RC r);
+  [DllImport("user32.dll", EntryPoint = "ClipCursor")] static extern bool FreeCursor(IntPtr none);
   [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
   [DllImport("winmm.dll")] static extern uint timeEndPeriod(uint ms);
   struct PT { public int x, y; }
+  struct RC { public int l, t, r, b; }
 
   static readonly object gate = new object();
   static readonly AutoResetEvent wake = new AutoResetEvent(false);
-  static double target = 1; static bool animate = true, smooth = true, active, quit;
+  static double target = 1; static bool animate = true, smooth = true, hold, active, quit;
 
   static void Say(string s) { lock (Console.Out) { Console.Out.WriteLine(s); Console.Out.Flush(); } }
   static double Num(string s) { return Math.Max(1, Math.Min(16, double.Parse(s, CultureInfo.InvariantCulture))); }
@@ -37,8 +43,9 @@ public static class MultiBoardLiveZoom {
       for (string line = Console.In.ReadLine(); line != null; line = Console.In.ReadLine()) {
         string[] a = line.Trim().Split(' ');
         lock (gate) {
-          if (a[0] == "go") { target = Num(a[1]); animate = a[2] == "1"; smooth = a[3] == "1"; active = true; }
+          if (a[0] == "go") { target = Num(a[1]); animate = a[2] == "1"; smooth = a[3] == "1"; hold = a[4] == "1"; active = true; }
           else if (a[0] == "set") target = Num(a[1]);
+          else if (a[0] == "fix") hold = a[1] == "1";
           else if (a[0] == "off") { target = 1; animate = a[1] == "1"; active = false; }
           else if (a[0] == "quit") break;
         }
@@ -59,28 +66,46 @@ public static class MultiBoardLiveZoom {
         bool sm; lock (gate) { if (quit) return; if (!active) { Say("closed"); continue; } sm = smooth; }
         try { MagSetFullscreenUseBitmapSmoothing(sm); } catch (Exception) { }
         timeBeginPeriod(1);
-        try { Zoom(); } finally { MagSetFullscreenTransform(1f, 0, 0); timeEndPeriod(1); }
+        try { Zoom(); } finally { MagSetFullscreenTransform(1f, 0, 0); FreeCursor(IntPtr.Zero); timeEndPeriod(1); }
         lock (gate) { if (quit) return; }
       }
     } finally { MagUninitialize(); }
   }
 
+  static double Within(double n, double size, double k) { return Math.Max(0, Math.Min(size - size / k, n)); }
   static void Zoom() {
-    double k = 1, shown = 0; int sx = int.MinValue, sy = 0; bool said = false; PT last = new PT();
+    double k = 1, shown = 0, ox = 0, oy = 0, dx = 0, dy = 0; bool held = false, clipped = false; string told = ""; int sx = int.MinValue, sy = 0; bool said = false; PT last = new PT();
     Stopwatch w = Stopwatch.StartNew(); double then = 0;
     while (true) {
-      double to; bool ani, on;
-      lock (gate) { if (quit) return; to = target; ani = animate; on = active; }
+      double to, was = k; bool ani, on, fix;
+      lock (gate) { if (quit) return; to = target; ani = animate; on = active; fix = hold; }
       double now = w.Elapsed.TotalMilliseconds, dt = Math.Min(40, now - then); then = now;
       k = !ani || Math.Abs(to - k) < 0.004 ? to : k + (to - k) * (1 - Math.Exp(-dt / 60)); // the same speed on a slow and on a fast computer
       if (!on && k < 1.006) { Say("closed"); return; }
       PT p; if (GetCursorPos(out p)) last = p; // fails for a moment on the lock screen
-      // the spot under the pointer stays where it is, so a click lands on what is seen
-      int x = (int)Math.Round(last.x * (1 - 1 / k)), y = (int)Math.Round(last.y * (1 - 1 / k));
+      int W = GetSystemMetrics(0), H = GetSystemMetrics(1);
+      if (fix) { // only a change of the level moves the picture, around the spot under the pointer
+        if (k != was) { ox = Within(last.x - (last.x - ox) * was / k, W, k); oy = Within(last.y - (last.y - oy) * was / k, H, k); }
+      } else { // the spot under the pointer stays where it is, so the picture goes along with the mouse
+        double fx = last.x * (1 - 1 / k), fy = last.y * (1 - 1 / k), f = ani ? Math.Exp(-dt / 90) : 0;
+        if (held) { dx = ox - fx; dy = oy - fy; } // it was fixed until now: glide to the pointer instead of jumping
+        dx = Math.Abs(dx) < 0.5 ? 0 : dx * f; dy = Math.Abs(dy) < 0.5 ? 0 : dy * f;
+        ox = Within(fx + dx, W, k); oy = Within(fy + dy, H, k);
+      }
+      held = fix;
+      int x = (int)Math.Round(ox), y = (int)Math.Round(oy);
       if (x != sx || y != sy || k != shown) {
         if (!MagSetFullscreenTransform((float)k, x, y)) { Say("fail transform"); lock (gate) active = false; return; }
         sx = x; sy = y; shown = k;
       }
+      if (fix && on) {
+        RC c, want; want.l = x; want.t = y; want.r = Math.Min(W, x + (int)(W / k)); want.b = Math.Min(H, y + (int)(H / k));
+        // other programs and Windows itself set the pointer free now and then
+        if (!GetClipCursor(out c) || c.l != want.l || c.t != want.t || c.r != want.r || c.b != want.b) ClipCursor(ref want);
+        clipped = true;
+        string seen = "view " + want.l + " " + want.t + " " + (want.r - want.l) + " " + (want.b - want.t);
+        if (k == to && seen != told) { told = seen; Say(seen); }
+      } else { told = ""; if (clipped) { clipped = false; FreeCursor(IntPtr.Zero); } }
       if (!said) { said = true; Say("on"); then = w.Elapsed.TotalMilliseconds; } // the first one takes Windows a moment
       Thread.Sleep(5);
     }

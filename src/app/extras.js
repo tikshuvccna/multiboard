@@ -368,31 +368,71 @@
   // Windows itself enlarges the screen when it can (livezoom.ps1): nothing is captured, so the picture and the pointer are never behind.
   // Otherwise a live picture of this screen is shown enlarged; it is always a little late.
   let lzWait = null; // starting
-  X.toggleLiveZoom = async () => {
-    if (lz) { leaveLiveZoom(); return; }
+  // fixed: the picture stays where it is and the mouse moves inside it, which is calmer for whoever is watching. Asking for the
+  // other kind while one is on changes over: follow the mouse to the right place, then hold the picture there.
+  // A picture painted by the window cannot do that (a click would land on something else than what is seen under the mouse),
+  // so there a fixed zoom is the frozen picture of the screen.
+  X.toggleLiveZoom = async (fixed) => {
+    fixed = !!fixed;
+    if (fixed && S.zoom) { A.fixedZoom(); return; }
+    if (lz) {
+      if (lz.closing || lz.fixed === fixed) leaveLiveZoom();
+      else if (lz.native) { lz.fixed = fixed; api.invoke('lz-fix', fixed); showKind(); }
+      else await frozen(lz.target);
+      return;
+    }
     if (lzWait) { lzWait = null; api.invoke('lz-stop', false); return; } // asked again while it was still starting: do not start
+    seenPart = null;
     const me = (lzWait = {}), z = S.cfg.zoom, level = clamp(z.level || 2, 1.25, 8);
     const slow = setTimeout(() => A.toast('Starting live zoom…', [], 1800), 700);
     let native = false, pic = null;
     try {
-      native = await api.invoke('lz-start', { level, animate: z.animate, smooth: z.smooth });
-      if (!native && lzWait === me) pic = await livePicture();
+      native = await api.invoke('lz-start', { level, animate: z.animate, smooth: z.smooth, fixed, pretend: X.pretend });
+      if (!native && !fixed && lzWait === me) pic = await livePicture();
     } catch (err) { if (lzWait === me) A.toast('Live zoom could not start: ' + (err.message || err)); }
     clearTimeout(slow);
     if (lzWait !== me) { if (native) api.invoke('lz-stop', false); if (pic) endPicture(pic); return; }
     lzWait = null;
+    if (!native && fixed) { await frozen(level); return; }
     if (!native && !pic) return;
-    const bar = el('div', 'ui hitui'), label = el('span');
+    const bar = el('div', 'ui hitui'), label = el('span'), name = el('b');
     bar.id = 'lzbar';
-    bar.append(el('b', '', 'Live zoom'), btn('−', () => X.liveZoomStep(-1), 'btn small'), label, btn('+', () => X.liveZoomStep(1), 'btn small'), btn('✕', () => leaveLiveZoom(), 'btn small'));
+    bar.append(name, btn('−', () => X.liveZoomStep(-1), 'btn small'), label, btn('+', () => X.liveZoomStep(1), 'btn small'), btn('✕', () => leaveLiveZoom(), 'btn small'));
     document.body.appendChild(bar);
-    lz = { native, pic, bar, label, k: 1, target: level, frames: 1 };
+    lz = { native, pic, bar, label, name, fixed, k: 1, target: level, frames: 1 };
     label.textContent = level.toFixed(1) + ' ×';
     A.queueRects();
     if (z.keys) api.invoke('lz-keys', true);
     if (pic) showPicture();
-    A.toast(z.keys ? 'Live zoom is on — the screen keeps working. Ctrl+↑ and Ctrl+↓ change the level; the small bar or the shortcut stops it.' : 'Live zoom is on — the screen keeps working. Use the small bar or the shortcut to stop.', [], 4000);
+    showKind();
+    if (seenPart) X.liveZoomView(seenPart); // it was told before the bar was there
+    if (!fixed) A.toast(z.keys ? 'Live zoom is on — the screen keeps working. Ctrl+↑ and Ctrl+↓ change the level; the small bar or the shortcut stops it.' : 'Live zoom is on — the screen keeps working. Use the small bar or the shortcut to stop.', [], 4000);
   };
+  function frozen(level) {
+    A.toast('Fixed zoom: with this screen setup it is a still picture of the screen, ready to draw on. Esc or the same shortcut ends it.', [], 4500);
+    return A.fixedZoom(level);
+  }
+  function showKind() {
+    lz.name.textContent = lz.fixed ? 'Fixed zoom' : 'Live zoom';
+    if (!lz.fixed) { document.body.classList.remove('lzfixed'); A.queueRects(); }
+  }
+  // fixed: only a part of the window is seen, so the small bar and the messages go there, at their usual size
+  let fixedTold = false, seenPart = null;
+  X.liveZoomView = (v) => {
+    seenPart = v;
+    if (!lz || !lz.fixed) return;
+    const { W, H } = A.dims(), st = document.body.style, k = W / v.w, set = (n, x) => st.setProperty('--lz-' + n, x + 'px');
+    st.setProperty('--lz-s', 1 / k); set('x', v.x); set('y', v.y);
+    set('right', Math.max(0, W - v.x - v.w) + 14 / k); set('bottom', Math.max(0, H - v.y - v.h) + 14 / k);
+    set('mid', v.x + v.w / 2); set('top', v.y + 22 / k);
+    document.body.classList.add('lzfixed');
+    A.queueRects();
+    if (fixedTold) return;
+    fixedTold = true; // once is enough: others are watching
+    const off = A.hk('fixedZoom'), follow = A.hk('liveZoom');
+    A.toast(off && follow ? `The picture stays still now. ${off} ends it, ${follow} follows the mouse again.` : 'The picture stays still now. The ✕ in the corner ends it.', [], 3500);
+  };
+  X.seenPart = () => (lz && lz.fixed ? seenPart : null); // for menus that open next to the pointer
   async function livePicture() {
     const src = await api.invoke('source-id');
     const stream = await navigator.mediaDevices.getUserMedia({
@@ -452,7 +492,7 @@
     lz = null;
     api.invoke('lz-keys', false);
     if (was.native) api.invoke('lz-stop', !!glide); else endPicture(was.pic);
-    was.bar.remove();
+    was.bar.remove(); document.body.classList.remove('lzfixed');
     A.queueRects();
   };
   X.state = () => ({ liveZoom: lz ? lz.frames : 0, magnifier: !!mag });
@@ -733,6 +773,8 @@
     check(g, 'Smooth the zoomed picture (off: sharp pixels)', cfg.zoom, 'smooth');
     g = group(p, 'Live zoom');
     check(g, 'Ctrl+↑ and Ctrl+↓ change the level while live zoom is on (other programs do not get these two shortcuts until it ends)', cfg.zoom, 'keys');
+    g = group(p, 'Fixed zoom');
+    g.appendChild(el('p', 'dim', 'The place around the mouse is enlarged and the picture stays still, while the screen keeps working. During live zoom the same shortcut holds the picture where it is.'));
     g = group(p, 'While zoomed');
     g.appendChild(el('p', 'dim', 'The mouse wheel or ↑ ↓ change the level, a click starts drawing, a right-click or Esc leaves.'));
 

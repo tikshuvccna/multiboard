@@ -24,6 +24,7 @@ const COMMANDS = {
   draw: ['Draw on the screen (on / off)', 'draw', 'Shift+Alt+A'],
   zoom: ['Zoom the screen', 'zoom', 'Shift+Alt+M'],
   liveZoom: ['Live zoom (the screen keeps moving)', 'livezoom', 'Shift+Alt+L'],
+  fixedZoom: ['Fixed zoom (the picture stays still)', 'fixedzoom', 'Shift+Alt+F'],
   board: ['Whiteboard (on / off)', 'board', 'Shift+Alt+B'],
   search: ['Search for any command', 'search', 'Shift+Alt+Space'],
   toolbar: ['Show / hide the toolbar', 'toolbar', 'F6'],
@@ -370,6 +371,7 @@ function createTray() {
   tray.setContextMenu(Menu.buildFromTemplate([
     item('Draw on screen', () => send('draw'), hk.draw),
     item('Zoom', () => send('zoom'), hk.zoom),
+    item('Fixed zoom (the picture stays still)', () => send('fixedzoom'), hk.fixedZoom),
     item('Whiteboard', () => send('board'), hk.board),
     item('Search for any command…', () => send('search'), hk.search),
     { type: 'separator' },
@@ -776,8 +778,11 @@ function registerIpc() {
   // the answer is false, and the window enlarges a live picture of its own screen instead.
   const lzCache = path.join(app.getPath('userData'), 'livezoom');
   livezoom.onEnd(() => send('livezoom-ended'));
-  ipcMain.handle('lz-start', (_e, o) => (selfTestDir || screen.getAllDisplays().length > 1 ? false : livezoom.on(lzCache, o)));
+  // fixed zoom: which part of the window can be seen
+  livezoom.onView((r) => { if (!win || win.isDestroyed()) return; const v = screen.screenToDipRect(null, r), b = win.getBounds(); send('livezoom-view', { x: v.x - b.x, y: v.y - b.y, w: v.width, h: v.height }); });
+  ipcMain.handle('lz-start', (_e, o) => (selfTestDir ? !!o.pretend : screen.getAllDisplays().length > 1 ? false : livezoom.on(lzCache, o)));
   ipcMain.handle('lz-set', (_e, n) => livezoom.level(+n || 1));
+  ipcMain.handle('lz-fix', (_e, yes) => livezoom.fix(!!yes));
   ipcMain.handle('lz-stop', (_e, animate) => livezoom.off(!!animate));
   if (!selfTestDir) setTimeout(() => livezoom.prepare(lzCache), 30000);
 

@@ -922,42 +922,50 @@
   function startFadeLoop() {
     if (fadeIv) return;
     fadeIv = setInterval(() => {
-      const sc = S.screen, now = Date.now();
-      let dead = false, anyFade = false;
-      const boxes = [], q = dpr * sc.view.k;
-      for (const o of sc.objects) {
-        if (!o.fadeAt) continue;
-        anyFade = true;
-        if (now >= o.fadeAt) dead = true; else if (o.fadeAt - now >= 760) continue;
-        boxes.push(MB.paintBox(o, q));
-      }
-      if (dead) {
-        const alive = (arr) => arr.filter((o) => !(o.fadeAt && now >= o.fadeAt));
-        sc.objects = alive(sc.objects);
-        const sameArr = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
-        const prune = (stack) => {
-          const out = [];
-          for (const snap of stack) {
-            const clean = alive(snap);
-            if (out.length && sameArr(out[out.length - 1], clean)) continue;
-            out.push(clean);
-          }
-          while (out.length && sameArr(out[out.length - 1], sc.objects)) out.pop();
-          return out;
-        };
-        sc.undo = prune(sc.undo);
-        sc.redo = prune(sc.redo);
-        anyFade = sc.objects.some((o) => !!o.fadeAt);
-      }
-      if (!anyFade) { clearInterval(fadeIv); fadeIv = null; }
-      if (boxes.length && S.surface === 'screen') requestDirty(boxes);
+      const now = Date.now();
+      let anyLeft = false;
+      for (const sc of S.spages) if (fadePage(sc, now)) anyLeft = true; // pages that are not showing too
+      if (!anyLeft) { clearInterval(fadeIv); fadeIv = null; }
     }, 60);
   }
-  const fadeStamp = () => {
-    const t = S.fade && S.surface === 'screen' && !S.zoom ? Date.now() + S.fade * 1000 : 0;
-    if (t) startFadeLoop();
-    return t;
+  // -> true while there is still fading ink on the page
+  function fadePage(sc, now) {
+    let dead = false, anyFade = false;
+    const boxes = [], q = dpr * sc.view.k;
+    for (const o of sc.objects) {
+      if (!o.fadeAt) continue;
+      anyFade = true;
+      if (now >= o.fadeAt) dead = true; else if (o.fadeAt - now >= 760) continue;
+      boxes.push(MB.paintBox(o, q));
+    }
+    if (dead) {
+      for (const o of S.sel) if (o.fadeAt && now >= o.fadeAt) S.sel.delete(o);
+      const alive = (arr) => arr.filter((o) => !(o.fadeAt && now >= o.fadeAt));
+      sc.objects = alive(sc.objects);
+      const sameArr = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+      const prune = (stack) => {
+        const out = [];
+        for (const snap of stack) {
+          const clean = alive(snap);
+          if (out.length && sameArr(out[out.length - 1], clean)) continue;
+          out.push(clean);
+        }
+        while (out.length && sameArr(out[out.length - 1], sc.objects)) out.pop();
+        return out;
+      };
+      sc.undo = prune(sc.undo);
+      sc.redo = prune(sc.redo);
+      anyFade = sc.objects.some((o) => !!o.fadeAt);
+    }
+    if (boxes.length && S.surface === 'screen' && sc === S.screen) requestDirty(boxes);
+    return anyFade;
+  }
+  // only on the screen: what is on a whiteboard stays. Notes, pictures and blurred areas stay too.
+  const fading = (o) => {
+    if (S.fade && S.surface === 'screen') { o.fadeAt = Date.now() + S.fade * 1000; startFadeLoop(); }
+    return o;
   };
+  const setFade = (n) => { S.fade = n; refreshUI(); savePrefs(); };
 
   // ======================================================================
   // Image editing (applies to an image object on the board or screen)
@@ -1116,6 +1124,7 @@
     if (e.note) { o.note = e.note; o.nw = e.nw; }
     if (e.existing) { if (e.existing.rot) o.rot = e.existing.rot; if (e.existing.fx) { o.fx = e.existing.fx; o.hue = e.existing.hue; } }
     else if (S.fx && !e.note) { o.fx = S.fx; o.hue = S.hue; }
+    if (!e.note && (!e.existing || e.existing.fadeAt)) fading(o); // the time starts when the typing is done
     pushUndo();
     const idx = e.existing ? sc.objects.indexOf(e.existing) : -1;
     if (idx >= 0) sc.objects[idx] = o; else sc.objects.push(o);
@@ -1193,7 +1202,7 @@
     }
     switch (tool) {
       case 'glyph':
-        addObjects([{ t: 'glyph', g: S.glyph.g, rot: S.glyph.rot || 0, x, y, s: 26 + S.sizes.text * 3, color: S.color }]);
+        addObjects([fading({ t: 'glyph', g: S.glyph.g, rot: S.glyph.rot || 0, x, y, s: 26 + S.sizes.text * 3, color: S.color })]);
         break;
       case 'protractor': MB.x.protDown(sx, sy); break;
       case 'bucket': bucketFill(x, y); break;
@@ -1219,7 +1228,7 @@
         S.laser.push({ x: sx, y: sy, t: performance.now(), start: true });
         break;
       case 'stamp':
-        addObjects([{ t: 'stamp', x, y, n: S.stampN++, color: S.color, r: 8 + S.sizes.text * 0.9 }]);
+        addObjects([fading({ t: 'stamp', x, y, n: S.stampN++, color: S.color, r: 8 + S.sizes.text * 0.9 })]);
         break;
       case 'text': startText(x, y, false); e.preventDefault(); break;
       case 'note': startText(x - MB.NOTE_W / 2, y - 30, true); e.preventDefault(); break;
@@ -1423,9 +1432,7 @@
           for (let i = 3; i < g.pts.length; i += 3) len += Math.hypot(g.pts[i] - g.pts[i - 3], g.pts[i + 1] - g.pts[i - 2]);
           S.hue = (S.hue + len * 0.9) % 360; // the next stroke carries the rainbow on
         }
-        const fa = fadeStamp();
-        if (fa) o.fadeAt = fa;
-        addObjects([o]);
+        addObjects([fading(o)]);
         break;
       }
       case 'shape': {
@@ -1436,9 +1443,7 @@
         if (g.kind === 'blur') { addObjects([{ t: 'blur', x1: g.x1, y1: g.y1, x2: g.x2, y2: g.y2, soft: g.soft }]); break; }
         const o = { t: g.kind, x1: g.x1, y1: g.y1, x2: g.x2, y2: g.y2, color: S.color, size: S.sizes.pen, fill: S.fill && MB.BOX.has(g.kind) };
         if (S.fx) { o.fx = S.fx; o.hue = S.hue; }
-        const fa = fadeStamp();
-        if (fa) o.fadeAt = fa;
-        addObjects([o]);
+        addObjects([fading(o)]);
         break;
       }
       case 'pan':
@@ -1855,11 +1860,21 @@
   let zoomBusy = false; // the picture of the screen is still being taken
   async function startZoom() {
     if (S.zoom) { leaveZoom(); return; }
+    await takeZoom();
+  }
+  async function takeZoom(still, level) {
     if (zoomBusy) return;
     zoomBusy = true;
-    try { await openZoom(); } finally { zoomBusy = false; }
+    try { await openZoom(still, level); } finally { zoomBusy = false; }
   }
-  async function openZoom() {
+  // the enlarged picture does not follow the mouse; asked while it is following: hold it where it is now
+  function fixedZoom(level) {
+    const z = S.zoom;
+    if (!z) return takeZoom(true, level);
+    if (!z.nav || z.closing || z.still) { leaveZoom(); return; }
+    z.still = { ...S.mouse }; zoomNav();
+  }
+  async function openZoom(still, level) {
     MB.x.stopLiveZoom();
     if (S.surface === 'board') setSurface('screen');
     const prevMode = S.mode;
@@ -1868,7 +1883,7 @@
     const bmp = await grab(true);
     const z = S.cfg.zoom;
     S.screen.bg = { image: bmp, w: W, h: H, sharp: !z.smooth };
-    S.zoom = { nav: true, k: 1, target: clamp(z.level || 2, 1, 12), prevMode };
+    S.zoom = { nav: true, k: 1, target: clamp(level || z.level || 2, 1, 12), prevMode, still: still === true && { ...S.mouse } };
     S.mode = 'draw';
     refreshUI(); zoomNav();
   }
@@ -1881,10 +1896,11 @@
     const z = S.zoom;
     if (!z || !z.nav || z.closing) return;
     z.k = zoomEase(z.k, z.target, 0.3);
-    const v = S.screen.view;
-    v.k = z.k; v.x = S.mouse.x * (1 - z.k); v.y = S.mouse.y * (1 - z.k);
+    const v = S.screen.view, at = z.still || S.mouse;
+    v.k = z.k; v.x = at.x * (1 - z.k); v.y = at.y * (1 - z.k);
     render();
     if (z.k !== z.target) requestAnimationFrame(zoomNav);
+    else if (z.still) { z.nav = false; refreshUI(); showPointer(); } // there: ready to draw
   }
   // leaving by hand (Esc, right click, the shortcut): glide back to the whole screen first; any other way out is immediate
   function leaveZoom() {
@@ -2873,8 +2889,16 @@
       flySep(f);
       row(f, 'ruler', 'Ruler (straight edge)', 'U', toggleRuler, { check: S.ruler.on });
       row(f, 'magic', 'Ink to shape', '', () => { S.assist = !S.assist; refreshUI(); }, { check: S.assist });
-      row(f, 'timer', `Fading ink: ${S.fade ? S.fade + ' s' : 'off'}`, '', () => { S.fade = FADES[(FADES.indexOf(S.fade) + 1) % FADES.length]; }, { keep: () => moreFly });
       row(f, 'hide', 'Hide ink on screen', 'I', toggleInk, { check: S.inkHidden });
+      flySep(f);
+      flyLabel(f, 'Fading ink (on the screen, not on a whiteboard)');
+      const fades = el('div', 'chips');
+      for (const n of FADES) {
+        const b = el('button', 'chip' + (S.fade === n ? ' active' : ''), n ? n + ' s' : 'Off');
+        b.onclick = () => { setFade(n); fades.querySelectorAll('.chip').forEach((x) => x.classList.toggle('active', x === b)); };
+        fades.appendChild(b);
+      }
+      f.appendChild(fades);
     }, 'Tools');
 
     sep();
@@ -2966,6 +2990,7 @@
       flyLabel(f, 'Zoom');
       row(f, 'zoom', S.zoom ? 'Exit zoom' : 'Zoom the screen', hk('zoom'), startZoom);
       row(f, 'zoom', 'Live zoom (screen keeps moving)', hk('liveZoom'), () => MB.x.toggleLiveZoom());
+      row(f, 'zoom', 'Fixed zoom (the picture stays still)', hk('fixedZoom'), () => MB.x.toggleLiveZoom(true));
       flyLabel(f, 'Screen recording');
       row(f, 'record', S.rec ? 'Stop recording' : 'Record the screen', hk('record'), toggleRecord);
       if (!S.rec) row(f, 'region', 'Record a region…', hk('recordRegion'), () => startSnip('region', 'record', 'rect'));
@@ -3395,6 +3420,7 @@
     sec('Anywhere in Windows (main modes)');
     line('Draw on the screen (on / off)', hk('draw')); line('Whiteboard', hk('board'));
     line('Zoom the screen', hk('zoom')); line('Live zoom', hk('liveZoom'));
+    line('Fixed zoom (the picture stays still)', hk('fixedZoom'));
     line('In zoom: closer / further · draw · leave', 'Wheel or ↑ ↓  ·  Click  ·  Right-click or Esc');
     if (S.cfg.zoom.keys) line('In live zoom: closer / further', 'Ctrl+↑  ·  Ctrl+↓');
     line('Record the screen (start / stop)', hk('record')); line('Pause / resume the recording', hk('pause'));
@@ -3759,6 +3785,8 @@
       case 'settings': MB.x.showSettings(); break;
       case 'pause': togglePause(); break;
       case 'livezoom': MB.x.toggleLiveZoom(); break;
+      case 'fixedzoom': MB.x.toggleLiveZoom(true); break;
+      case 'livezoom-view': MB.x.liveZoomView(arg); break;
       case 'livezoom-step': MB.x.liveZoomStep(arg); break;
       case 'livezoom-ended': MB.x.stopLiveZoom(); break;
       case 'capture-active': captureActive(); break;
@@ -3785,7 +3813,7 @@
   let lastPrefs = '';
   function savePrefs() {
     try {
-      const j = JSON.stringify({ color: S.colors.pen, hlColor: S.colors.hl, keyColors: keyColorsChanged() ? KEY_COLOR_LIST.map((x) => x[1]) : undefined, fx: S.fx, sizes: S.sizes, shapeTool: S.shapeTool, tool: S.tool, fill: S.fill, assist: S.assist, mic: S.mic, touchDraw: !!S.touchDraw });
+      const j = JSON.stringify({ color: S.colors.pen, hlColor: S.colors.hl, keyColors: keyColorsChanged() ? KEY_COLOR_LIST.map((x) => x[1]) : undefined, fx: S.fx, sizes: S.sizes, shapeTool: S.shapeTool, tool: S.tool, fill: S.fill, assist: S.assist, fade: S.fade, mic: S.mic, touchDraw: !!S.touchDraw });
       if (j === lastPrefs) return; // unchanged: skip the disk write
       lastPrefs = j; localStorage.setItem('prefs', j);
     } catch { /* optional */ }
@@ -3798,6 +3826,7 @@
       if (typeof p.hlColor === 'string') S.colors.hl = p.hlColor;
       if (Array.isArray(p.keyColors) && p.keyColors.length === KEY_COLOR_LIST.length && p.keyColors.every((c) => /^#[0-9a-f]{6}$/i.test(c))) setKeyColors(p.keyColors);
       if (typeof p.fx === 'string') S.fx = p.fx;
+      if (FADES.includes(p.fade)) S.fade = p.fade;
       if (p.sizes) Object.assign(S.sizes, p.sizes);
       if (SHAPES.includes(p.shapeTool)) S.shapeTool = p.shapeTool;
       if (typeof p.tool === 'string' && p.tool !== 'protractor') S.tool = p.tool;
@@ -3837,7 +3866,7 @@
   MB.app = {
     S, api, el, icon, clamp, sleep, toast, openModal, closeModal, withDialog, setColor, setTool, cur, toWorld, replaceOne, addObjects,
     refreshUI, requestRender, requestLive, savePrefs, restorePrefs, canvasBytes, captureBytes, bmpToCanvas, encodeCanvas, saveCanvas, startSnip, applyToolbarLayout, saveCfg, queueRects,
-    annotateCanvas, setMode, grab, handleCapture, startDrag, showPointer, cropCanvas, closeFlyouts, applyInteractivity, hk, dims: () => ({ W, H, dpr }),
+    fixedZoom, annotateCanvas, setMode, grab, handleCapture, startDrag, showPointer, cropCanvas, closeFlyouts, applyInteractivity, hk, dims: () => ({ W, H, dpr }),
     // used by the small map (boardnav.js)
     glideTo, panBy, stopGlide, glideZoom, zoomAt, fitView, isBusy: () => !!G || !!glide,
     // used by the round menu (radial.js)
@@ -3850,7 +3879,7 @@
     cmd: {
       SHAPES, SHAPE_NAMES, FX, FILTERS, BOARD_BGS, BG_NAMES, PATTERNS, PATTERN_NAMES,
       commitEdit: () => { if (editing) commitText(); },
-      toggleDraw, setFx, setBoardBg, setPattern, cycleGlass, startCrop, imageOp, duplicateSelection, deleteSelection, reorderSelection, removePage, pageStep, pageTo, fitView, startTimerFor, selectAll,
+      FADES, setFade, toggleDraw, setFx, setBoardBg, setPattern, cycleGlass, startCrop, imageOp, duplicateSelection, deleteSelection, reorderSelection, removePage, pageStep, pageTo, fitView, startTimerFor, selectAll,
       pageCount: () => (S.surface === 'board' ? S.pages.length : S.spages.length),
       zoomBy: zoomStepBy, zoomTo: zoomToPct, screenStep,
       setSize: (key, n) => { S.sizes[key] = clamp(Math.round(n), 1, 40); refreshUI(); requestLive(); toast(`${{ pen: 'Pen thickness', hl: 'Highlighter width', text: 'Text size' }[key]}: ${S.sizes[key]}`, [], 1800); },
@@ -4175,7 +4204,7 @@
       setTool('rect'); setColor('#34c759'); ok.colour = css().includes('#34c759');
       S.fill = true; ev('pointermove', 300, 300, { buttons: 0 }); ok.filled = css() !== looks.rect && css().includes('fill="#34c759"'); S.fill = false;
       setTool('stamp'); const n0 = S.stampN; ev('pointerdown', 300, 300); ev('pointerup', 300, 300); ok.nextNumber = S.stampN === n0 + 1 && css().includes('>' + (n0 + 1) + '</text>');
-      setTool('pen'); key('keydown', 'Shift', { shiftKey: true }); await sleep(180); ok.heldLine = css().includes(ICONS.line);
+      setTool('pen'); for (let i = 0; i < 8 && !css().includes(ICONS.line); i++) { key('keydown', 'Shift', { shiftKey: true }); await sleep(180); } /* right after the start the window loses the focus once, which lets go of held keys */ ok.heldLine = css().includes(ICONS.line);
       key('keydown', 'Control', { shiftKey: true, ctrlKey: true }); await sleep(180); ok.heldArrow = css().includes(ICONS.arrow);
       key('keyup', 'Shift', {}); ok.heldNothing = css().includes(ICONS.pen);
       setTool('select'); ok.select = css() === 'default'; setTool('pan'); ok.pan = css() === 'grab'; setTool('laser'); ok.laser = css() === 'none';
@@ -4206,6 +4235,32 @@
       S.cfg.zoom = { level: 1.5, animate: true, smooth: true, keys: true }; await open(); ok.zoomGlides = S.screen.view.k > 1 && S.screen.view.k < 1.5;
       for (let i = 0; i < 100 && S.screen.view.k !== 1.5; i++) await sleep(20); ok.zoomArrives = S.screen.view.k === 1.5;
       leaveZoom(); ok.glidesOut = !!S.zoom && S.zoom.closing; for (let i = 0; i < 100 && S.zoom; i++) await sleep(20); ok.zoomClosed = !S.zoom && S.screen.view.k === 1 && !S.screen.bg;
+      // fading ink: which things fade, where, and that the choice is remembered
+      S.fade = 3; const last = () => cur().objects[cur().objects.length - 1], drawn = (t) => { setTool(t); ev('pointerdown', 300, 300); ev('pointermove', 360, 340); ev('pointerup', 360, 340); return last(); };
+      ok.fadesInk = !!drawn('pen').fadeAt && !!drawn('arrow').fadeAt && !!drawn('stamp').fadeAt;
+      setTool('text'); ev('pointerdown', 500, 300); ev('pointerup', 500, 300); editing.el.textContent = 'שלום'; commitText(); ok.fadesText = last().t === 'text' && !!last().fadeAt;
+      await open(); S.zoom.nav = false; ok.fadesFrozen = !!drawn('pen').fadeAt; exitZoom();
+      const first = S.screen; newPage(); drawn('pen'); for (const p of S.spages) for (const o of p.objects) if (o.fadeAt) o.fadeAt = Date.now() + 100;
+      await sleep(300); ok.fadedEverywhere = !first.objects.some((o) => o.fadeAt) && !cur().objects.length; removePage();
+      setFade(6); S.fade = 0; restorePrefs(); ok.fadeKept = S.fade === 6; setFade(0); setTool('pen'); ok.noFade = !drawn('pen').fadeAt;
+      // fixed zoom: the frozen picture does not go along with the mouse
+      S.cfg.zoom = { level: 2, animate: false, smooth: true, keys: true }; await open(); const at0 = S.screen.view.x;
+      await MB.x.toggleLiveZoom(true); S.mouse.x = 700; S.mouse.y = 500; zoomNav();
+      ok.fixedHolds = at0 === -300 && S.screen.view.x === -300 && S.screen.view.y === -200 && !S.zoom.nav; ok.fixedDraws = css() !== 'zoom-in';
+      await MB.x.toggleLiveZoom(true); ok.fixedEnds = !S.zoom;
+      S.cfg.zoom.animate = true; await MB.x.toggleLiveZoom(true); for (let i = 0; i < 100 && S.zoom && S.zoom.nav; i++) await sleep(20);
+      ok.fixedFrozen = !!S.zoom && !S.zoom.nav && S.screen.view.k === 2; if (S.zoom) exitZoom();
+      // fixed zoom by Windows: the small bar and the messages are inside the part that is seen
+      MB.x.pretend = true; await MB.x.toggleLiveZoom(true); const lb = document.getElementById('lzbar'), part = { x: 200, y: 100, w: W / 2, h: H / 2 };
+      const inside = (n) => { const r = n.getBoundingClientRect(); return r.width > 0 && r.left >= part.x && r.top >= part.y && r.right <= part.x + part.w && r.bottom <= part.y + part.h; };
+      document.getElementById('toasts').textContent = ''; MB.x.liveZoomView(part); await sleep(50);
+      ok.barSeen = !!lb && inside(lb); ok.messageSeen = inside(document.getElementById('toasts')); const rad = () => { const r = document.querySelector('.radial'); r.style.animation = 'none'; return r; };
+      ok.menuSeen = [[W - 1, H - 1], [part.x + 2, part.y + 2], [part.x + part.w - 2, part.y + part.h - 2]].every(([x, y]) => { MB.x.radial(x, y); return inside(rad()); }); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      MB.x.search(); await sleep(60); ok.searchSeen = inside(document.querySelector('.cmdk-box')); MB.x.search(); showHelp(); await sleep(60); ok.helpSeen = inside(document.querySelector('#modal > *')); closeModal();
+      info.lzbar = lb && lb.textContent; info.lzmsg = document.getElementById('toasts').textContent;
+      await MB.x.toggleLiveZoom(false); ok.followsAgain = lb.isConnected && !document.body.classList.contains('lzfixed');
+      await MB.x.toggleLiveZoom(true); MB.x.liveZoomView(part); await MB.x.toggleLiveZoom(true); ok.fixedOff = !lb.isConnected && !document.body.classList.contains('lzfixed');
+      MB.x.pretend = false; S.mode = 'draw'; refreshUI();
       S.cfg.zoom = keep;
       for (const n of ['pointermove', 'pointerdown', 'pointerup']) document.removeEventListener(n, block, true);
       info.ok = ok; info.failed = Object.keys(ok).filter((k) => !ok[k]);
